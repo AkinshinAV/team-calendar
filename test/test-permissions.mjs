@@ -559,6 +559,50 @@ console.log("Фильтр «Все сотрудники»");
   });
 }
 
+console.log("Скорость: withSync и кэш записей");
+{
+  const e5 = createEnv({ now: "2026-12-02T09:00:00Z" });
+  const o5 = e5.setup();
+  const m = e5.call({ action: "addPerson", key: o5.ownerKey, name: "Игорь", role: "manager" });
+  const mk = e5.keyOf(m.id);
+  const T = "2026-12-02", TOM = "2026-12-03";
+  t("без withSync ответ save/remove как раньше: есть entry, нет people/entries", () => {
+    const r = e5.call({ action: "save", key: mk, entry: { person: m.id, date: T, from: "10:00", to: "11:00", text: "замер" } });
+    assert.equal(r.ok, true);
+    assert.ok(r.entry && r.entry.id);
+    assert.equal(r.people, undefined);
+    assert.equal(r.entries, undefined);
+    const rm = e5.call({ action: "remove", key: mk, id: r.entry.id });
+    assert.equal(rm.ok, true);
+    assert.equal(rm.people, undefined);
+  });
+  t("withSync на save: снимок как у sync, новая запись сразу в entries, лист не читают дважды отдельно не проверяем", () => {
+    const r = e5.call({ action: "save", key: o5.ownerKey, withSync: true, sec: "k", from: T, to: "2026-12-07", entry: { person: m.id, date: TOM, from: "11:00", to: "12:30", text: "офис" } });
+    assert.equal(r.ok, true);
+    assert.ok(Array.isArray(r.people) && Array.isArray(r.entries));
+    assert.equal(r.me.id, o5.ownerId);
+    assert.ok(r.entries.some((e) => e.id === r.entry.id && e.c === "офис" && e.d === TOM));
+    const viaSync = e5.call({ action: "sync", key: o5.ownerKey, from: T, to: "2026-12-07" });
+    assert.deepEqual(viaSync.entries.map((e) => e.id).sort(), r.entries.map((e) => e.id).sort());
+  });
+  t("withSync на remove: удалённой записи в снимке нет", () => {
+    const add = e5.call({ action: "save", key: mk, entry: { person: m.id, date: T, from: "15:00", to: "16:00", text: "снять" } });
+    const r = e5.call({ action: "remove", key: mk, withSync: true, from: T, to: "2026-12-07", id: add.entry.id });
+    assert.equal(r.ok, true);
+    assert.ok(Array.isArray(r.entries));
+    assert.ok(!r.entries.some((e) => e.id === add.entry.id));
+    const viaSync = e5.call({ action: "sync", key: mk, from: T, to: "2026-12-07" });
+    assert.ok(!viaSync.entries.some((e) => e.id === add.entry.id));
+  });
+  t("withSync не обходит права: менеджер не удаляет чужое и не получает снимок", () => {
+    const other = e5.call({ action: "addPerson", key: o5.ownerKey, name: "Другой", role: "manager" });
+    const e = e5.call({ action: "save", key: e5.keyOf(other.id), entry: { person: other.id, date: T, from: "09:00", to: "10:00", text: "чужое" } });
+    const r = e5.call({ action: "remove", key: mk, withSync: true, id: e.entry.id });
+    assert.equal(r.error, "no_rights");
+    assert.equal(r.entries, undefined);
+  });
+}
+
 t("в коде Code.gs нет символов | и &", () => {
   const src = require("node:fs").readFileSync(new URL("../Code.gs", import.meta.url), "utf8");
   assert.equal(/[|&]/.test(src), false);

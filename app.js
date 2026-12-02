@@ -74,6 +74,7 @@
   let fetchedAt = 0;
   let view = { date: null, start: null, person: "self" };
   let syncing = false, syncQueued = false;
+  let dataVer = 0;          // растёт при локальном изменении; устаревший sync не затирает доску
   let openedViaLink = false;
   let lastSig = "";
   let sec = null;            // текущая секция: "k" (Кухни) или "r" (Ремонт); null — старый сервер без секций
@@ -186,8 +187,13 @@
     if (!navigator.onLine) { setStatus("err", "Офлайн"); return; }
     syncing = true;
     const asked = sec;
+    const ver = dataVer;
     const res = await post({ action: "sync", from: view.start || undefined, to: view.start ? addDays(view.start, 6) : undefined });
     syncing = false;
+    if (dataVer !== ver) {                 // пока ждали, запись уже изменили локально — этот ответ может быть старым
+      if (syncQueued) { syncQueued = false; syncNow(); }
+      return;
+    }
     if (res.ok && asked !== sec) { syncNow(); return; }   // пока ждали ответ, переключили секцию — ответ устарел
     if (!res.ok) {
       if (res.error === "forbidden") { showForbidden(); return; }
@@ -198,6 +204,40 @@
     setStatus("ok", "");
     applyData(res);
     if (syncQueued) { syncQueued = false; syncNow(); }
+  }
+
+  function snapshotEntries() { return data && data.entries ? data.entries.slice() : []; }
+  function restoreEntries(prev) {
+    if (!data) return;
+    dataVer++;
+    data.entries = prev;
+    lastSig = "";
+    renderAll();
+  }
+  function hasSyncPayload(res) { return !!(res && res.ok && res.people && Array.isArray(res.entries)); }
+  function applyLocalEntries() {
+    lastSig = "";
+    try { localStorage.setItem(LS_CACHE, JSON.stringify(data)); } catch (e) {}
+    renderAll();
+  }
+  // Мгновенно правит доску до ответа сервера. dataVer не даёт параллельному опросу вернуть старую запись.
+  function localUpsert(entry) {
+    if (!data || !entry) return;
+    dataVer++;
+    const i = data.entries.findIndex((e) => e.id === entry.id);
+    if (i >= 0) data.entries[i] = entry;
+    else data.entries.push(entry);
+    applyLocalEntries();
+  }
+  function localRemove(id) {
+    if (!data) return;
+    dataVer++;
+    data.entries = data.entries.filter((e) => e.id !== id);
+    applyLocalEntries();
+  }
+  function afterWrite(res, fallback) {
+    if (hasSyncPayload(res)) applyData(res);
+    else { if (fallback) fallback(); syncNow(); }
   }
 
   function applyData(res) {
@@ -688,20 +728,44 @@
           const f = fromSel.get(), t = toSel.get();
           if (t <= f) { err.textContent = errText("bad_time"); return; }
           busy = true; saveBtn.disabled = true; err.textContent = "";
-          const res = await post({ action: "save", entry: { id: entry ? entry.id : undefined, person: pid, date, from: fmtMin(f), to: fmtMin(t), text: text.value } });
-          busy = false; saveBtn.disabled = false;
-          if (!res.ok) { err.textContent = errText(res.error) + (res.with ? ": " + res.with : ""); if (res.error === "forbidden") showForbidden(); return; }
-          ctl.closeAll(); syncNow();
+          const prev = snapshotEntries();
+          const draft = { id: entry ? entry.id : ("tmp-" + Date.now()), p: pid, d: date, f: fmtMin(f), t: fmtMin(t), c: text.value, u: "" };
+          localUpsert(draft);
+          ctl.closeAll();
+          const res = await post({ action: "save", withSync: true, entry: { id: entry ? entry.id : undefined, person: pid, date, from: fmtMin(f), to: fmtMin(t), text: text.value } });
+          busy = false;
+          if (!res.ok) {
+            restoreEntries(prev);
+            toast(errText(res.error) + (res.with ? ": " + res.with : ""));
+            if (res.error === "forbidden") showForbidden();
+            return;
+          }
+          afterWrite(res, () => {
+            data.entries = data.entries.filter((e) => e.id !== draft.id);
+            if (res.entry) {
+              const i = data.entries.findIndex((e) => e.id === res.entry.id);
+              if (i >= 0) data.entries[i] = res.entry; else data.entries.push(res.entry);
+            }
+            applyLocalEntries();
+          });
         });
         if (entry) {
           const del = el("button", { class: "btn danger", type: "button" }, "Удалить");
           del.addEventListener("click", async () => {
             if (busy) return;
             busy = true; del.disabled = true;
-            const res = await post({ action: "remove", id: entry.id });
-            busy = false; del.disabled = false;
-            if (!res.ok) { err.textContent = errText(res.error); return; }
-            ctl.closeAll(); syncNow();
+            const prev = snapshotEntries();
+            localRemove(entry.id);
+            ctl.closeAll();
+            const res = await post({ action: "remove", withSync: true, id: entry.id });
+            busy = false;
+            if (!res.ok) {
+              restoreEntries(prev);
+              toast(errText(res.error));
+              if (res.error === "forbidden") showForbidden();
+              return;
+            }
+            afterWrite(res);
           });
           acts.append(del);
         }

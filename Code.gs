@@ -486,7 +486,12 @@ function entryRow_(e) {
   return [e.id, e.pid, e.pname, e.d, e.f, e.t, e.c, e.created, e.updated, e.deleted, e.by];
 }
 
-function loadEntries_(sec) {
+function loadEntries_(sec, holder) {
+  if (holder) {
+    if (holder._ent) {
+      if (holder._ent[sec]) return holder._ent[sec];
+    }
+  }
   var sh = entriesSheet_(sec, false);
   if (!sh) {
     if (sec === "r") return [];
@@ -497,7 +502,33 @@ function loadEntries_(sec) {
   for (var i = 0; i < rows.length; i++) {
     if (str_(rows[i][0]) !== "") list.push(entryFromRow_(rows[i], i));
   }
+  if (holder) {
+    if (!holder._ent) holder._ent = {};
+    holder._ent[sec] = list;
+  }
   return list;
+}
+
+// Если клиент прислал withSync=true, в ответ на save/remove сразу кладём снимок как у sync —
+// второй запрос не нужен. Берём записи из кэша этого же обращения, лист ещё раз не читаем.
+function attachSync_(c, body, res) {
+  if (!res) return res;
+  if (!res.ok) return res;
+  if (body.withSync !== true) return res;
+  var s = handleSync_(c, body);
+  res.today = s.today;
+  res.nowMin = s.nowMin;
+  res.me = s.me;
+  res.people = s.people;
+  res.entries = s.entries;
+  res.manage = s.manage;
+  res.dayStart = s.dayStart;
+  res.dayEnd = s.dayEnd;
+  res.sec = s.sec;
+  res.secs = s.secs;
+  if (s.viewHidden) res.viewHidden = s.viewHidden;
+  if (s.settings) res.settings = s.settings;
+  return res;
 }
 
 function saveEntry_(e, sec) {
@@ -532,7 +563,7 @@ function handleSync_(c, body) {
   }
   if (daysBetween_(from, to) > MAX_RANGE_DAYS) to = addDays_(from, MAX_RANGE_DAYS);
 
-  var entries = loadEntries_(c.sec);
+  var entries = loadEntries_(c.sec, c);
   var outE = [];
   for (var i = 0; i < entries.length; i++) {
     var e = entries[i];
@@ -666,7 +697,7 @@ function handleSave_(c, body) {
   var inp = body.entry;
   if (!inp) return fail_("bad_entry");
   if (c.secDenied) return fail_("no_rights");
-  var entries = loadEntries_(c.sec);
+  var entries = loadEntries_(c.sec, c);
   var existing = null;
   if (inp.id) {
     for (var i = 0; i < entries.length; i++) {
@@ -723,7 +754,7 @@ function handleSave_(c, body) {
     existing.by = c.u.id;
     saveEntry_(existing, c.sec);
     log_(c.u.name, "изменил запись", target.name, d, was, d + " " + describe_(existing), secName_(c.sec));
-    return { ok: true, entry: { id: existing.id, p: pid, d: d, f: existing.f, t: existing.t, c: text, u: stamp } };
+    return attachSync_(c, body, { ok: true, entry: { id: existing.id, p: pid, d: d, f: existing.f, t: existing.t, c: text, u: stamp } });
   }
   var fresh = {
     row: 0, id: newId_("e"), pid: pid, pname: target.name, d: d,
@@ -735,13 +766,14 @@ function handleSave_(c, body) {
   if (row < 2) row = 2;
   fresh.row = row;
   saveEntry_(fresh, c.sec);
+  entries.push(fresh);
   log_(c.u.name, "добавил запись", target.name, d, "", describe_(fresh), secName_(c.sec));
-  return { ok: true, entry: { id: fresh.id, p: pid, d: d, f: fresh.f, t: fresh.t, c: text, u: stamp } };
+  return attachSync_(c, body, { ok: true, entry: { id: fresh.id, p: pid, d: d, f: fresh.f, t: fresh.t, c: text, u: stamp } });
 }
 
 function handleRemove_(c, body) {
   if (c.secDenied) return fail_("no_rights");
-  var entries = loadEntries_(c.sec);
+  var entries = loadEntries_(c.sec, c);
   var e = null;
   for (var i = 0; i < entries.length; i++) {
     if (entries[i].id === String(body.id)) e = entries[i];
@@ -755,7 +787,7 @@ function handleRemove_(c, body) {
   e.by = c.u.id;
   saveEntry_(e, c.sec);
   log_(c.u.name, "удалил запись", target.name, e.d, describe_(e), "", secName_(c.sec));
-  return { ok: true };
+  return attachSync_(c, body, { ok: true });
 }
 
 function handleJournal_(c, body) {
