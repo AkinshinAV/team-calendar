@@ -1071,7 +1071,8 @@ function ownerLink_() {
   }
   if (id === "") return "";
   var key = props.getProperty("K_" + id);
-  var url = EXEC_URL || ScriptApp.getService().getUrl();
+  var url = EXEC_URL;
+  if (!url) url = ScriptApp.getService().getUrl();
   if (!url) return "";
   url = url.replace(/\/dev$/, "/exec");
   return SITE_URL + "#u=" + encodeURIComponent(url) + AMP + "k=" + key;

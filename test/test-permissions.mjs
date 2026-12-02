@@ -272,7 +272,7 @@ t("ссылка владельца строится из адреса /exec и �
   env.ctx.showOwnerLink();
   assert.ok(env.dialogs.length === 1);
   assert.ok(env.dialogs[0].html.includes("k=" + ownerKey));
-  assert.ok(env.dialogs[0].html.includes("u=https%3A%2F%2Fscript.google.com%2Fmacros%2Fs%2FMOCK%2Fexec"));
+  assert.ok(env.dialogs[0].html.includes("u=https%3A%2F%2Fscript.google.com%2Fmacros%2Fs%2FAKfycbwS0zSnfUKkOf8BouDyzXjPOXOa9LvBxiiwHcA3XH6bXiWvlGsB8dSPb2lX2zyAr0uTUQ%2Fexec"));
 });
 t("повторный setup не создаёт второго владельца и не стирает данные", () => {
   const before = env.ctx.loadPeople_().length;
