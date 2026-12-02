@@ -8,6 +8,8 @@
 
 var BOT_NAME = "kalendar_zanyatosti_akv_bot";
 var SITE_URL = "https://akinshinav.github.io/team-calendar/";
+// Адрес веб-приложения /exec. getUrl() иногда возвращает неверный адрес, поэтому сначала берём этот.
+var EXEC_URL = "https://script.google.com/macros/s/AKfycbwS0zSnfUKkOf8BouDyzXjPOXOa9LvBxiiwHcA3XH6bXiWvlGsB8dSPb2lX2zyAr0uTUQ/exec";
 var TZ = "Europe/Moscow";
 var DAY_START = 540;
 var DAY_END = 1200;
@@ -1069,7 +1071,7 @@ function ownerLink_() {
   }
   if (id === "") return "";
   var key = props.getProperty("K_" + id);
-  var url = ScriptApp.getService().getUrl();
+  var url = EXEC_URL || ScriptApp.getService().getUrl();
   if (!url) return "";
   url = url.replace(/\/dev$/, "/exec");
   return SITE_URL + "#u=" + encodeURIComponent(url) + AMP + "k=" + key;
