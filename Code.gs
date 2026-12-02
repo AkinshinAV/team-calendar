@@ -1,0 +1,1096 @@
+/**
+ * Календарь занятости сотрудников — серверная часть (Google Apps Script).
+ * Вставьте весь файл в «Расширения → Apps Script», затем в таблице
+ * откройте меню «Календарь» → «1. Первичная настройка».
+ * Все права проверяются здесь, на сервере. Токен бота хранится только
+ * в свойствах скрипта и в коде не пишется.
+ */
+
+var BOT_NAME = "kalendar_zanyatosti_akv_bot";
+var SITE_URL = "https://akinshinav.github.io/team-calendar/";
+var TZ = "Europe/Moscow";
+var DAY_START = 540;
+var DAY_END = 1200;
+var STEP = 5;
+var MAX_RANGE_DAYS = 62;
+var AMP = String.fromCharCode(38);
+
+var SH_PEOPLE = "Люди";
+var SH_ENTRIES = "Записи";
+var SH_LOG = "Журнал";
+var H_PEOPLE = ["ID", "Имя", "Роль", "Видит всех", "Редактирует всех", "Архив и журнал", "Добавляет менеджеров", "Telegram", "Сводка в Telegram", "Статус", "Создан", "Кем создан"];
+var H_ENTRIES = ["ID", "Сотрудник (ID)", "Сотрудник", "Дата", "С", "По", "Комментарий", "Создана", "Изменена", "Удалена", "Кто менял"];
+var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало"];
+var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow"];
+
+/* ---------- время ---------- */
+
+function now_() {
+  return new Date();
+}
+
+function nowStr_() {
+  return Utilities.formatDate(now_(), TZ, "yyyy-MM-dd HH:mm:ss");
+}
+
+function today_() {
+  return Utilities.formatDate(now_(), TZ, "yyyy-MM-dd");
+}
+
+function nowMin_() {
+  return Number(Utilities.formatDate(now_(), TZ, "H")) * 60 + Number(Utilities.formatDate(now_(), TZ, "m"));
+}
+
+function isDate_(s) {
+  if (typeof s !== "string") return false;
+  return /^\d{4}-\d{2}-\d{2}$/.test(s);
+}
+
+function utcOf_(ds, n) {
+  var p = ds.split("-");
+  return new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + n));
+}
+
+function addDays_(ds, n) {
+  return utcOf_(ds, n).toISOString().slice(0, 10);
+}
+
+function daysBetween_(a, b) {
+  return Math.round((utcOf_(b, 0).getTime() - utcOf_(a, 0).getTime()) / 86400000);
+}
+
+function toMin_(s) {
+  if (typeof s !== "string") return -1;
+  var m = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (!m) return -1;
+  var h = Number(m[1]);
+  var mi = Number(m[2]);
+  if (h > 23) return -1;
+  if (mi > 59) return -1;
+  return h * 60 + mi;
+}
+
+function two_(n) {
+  return n < 10 ? "0" + n : String(n);
+}
+
+function fmtMin_(n) {
+  return two_(Math.floor(n / 60)) + ":" + two_(n % 60);
+}
+
+/* ---------- ответы ---------- */
+
+function json_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+
+function fail_(code) {
+  return { ok: false, error: code };
+}
+
+function errorText_(err) {
+  if (!err) return "error";
+  if (err.message) return String(err.message);
+  return String(err);
+}
+
+function doGet() {
+  return json_({ ok: true, service: "team-calendar" });
+}
+
+function doPost(e) {
+  var locked = false;
+  var lock = LockService.getScriptLock();
+  try {
+    if (!e) return json_(fail_("empty"));
+    if (!e.postData) return json_(fail_("empty"));
+    if (!e.postData.contents) return json_(fail_("empty"));
+    var body = JSON.parse(e.postData.contents);
+    if (!body) return json_(fail_("bad_action"));
+    var action = String(body.action);
+    if (WRITE_ACTIONS.indexOf(action) !== -1) {
+      lock.waitLock(25000);
+      locked = true;
+    }
+    var c = load_(body.key);
+    if (!c) return json_(fail_("forbidden"));
+    return json_(route_(c, action, body));
+  } catch (err) {
+    return json_(fail_(errorText_(err)));
+  } finally {
+    if (locked) {
+      try { lock.releaseLock(); } catch (e2) {}
+    }
+  }
+}
+
+function route_(c, action, body) {
+  if (action === "sync") return handleSync_(c, body);
+  if (action === "save") return handleSave_(c, body);
+  if (action === "remove") return handleRemove_(c, body);
+  if (action === "journal") return handleJournal_(c, body);
+  if (action === "addPerson") return handleAddPerson_(c, body);
+  if (action === "updatePerson") return handleUpdatePerson_(c, body);
+  if (action === "removePerson") return handleRemovePerson_(c, body);
+  if (action === "reissue") return handleReissue_(c, body);
+  if (action === "getLink") return handleGetLink_(c, body);
+  if (action === "saveSettings") return handleSaveSettings_(c, body);
+  if (action === "tgRefresh") return handleTgRefresh_(c, body);
+  if (action === "sendSummaryNow") return handleSummaryNow_(c, body);
+  return fail_("bad_action");
+}
+
+/* ---------- таблица ---------- */
+
+function ss_() {
+  var s = null;
+  try { s = SpreadsheetApp.getActiveSpreadsheet(); } catch (e) { s = null; }
+  if (s) return s;
+  var id = PropertiesService.getScriptProperties().getProperty("SS_ID");
+  if (!id) throw new Error("no_spreadsheet");
+  return SpreadsheetApp.openById(id);
+}
+
+function ensureRows_(sh, last) {
+  var max = sh.getMaxRows();
+  if (last > max) sh.insertRowsAfter(max, last - max + 200);
+}
+
+function ensureSheet_(ss, name, headers) {
+  var sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  var rg = sh.getRange(1, 1, 1, headers.length);
+  rg.setNumberFormat("@");
+  rg.setValues([headers]);
+  rg.setFontWeight("bold");
+  sh.setFrozenRows(1);
+  return sh;
+}
+
+function readRows_(sh, ncols) {
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  return sh.getRange(2, 1, last - 1, ncols).getValues();
+}
+
+function writeRow_(sh, row, values) {
+  ensureRows_(sh, row);
+  var rg = sh.getRange(row, 1, 1, values.length);
+  rg.setNumberFormat("@");
+  rg.setValues([values]);
+}
+
+function appendRow_(sh, values) {
+  var row = sh.getLastRow() + 1;
+  if (row < 2) row = 2;
+  writeRow_(sh, row, values);
+  return row;
+}
+
+function str_(v) {
+  if (v === null) return "";
+  if (v === undefined) return "";
+  return String(v);
+}
+
+function cellDate_(v) {
+  if (Object.prototype.toString.call(v) === "[object Date]") return Utilities.formatDate(v, TZ, "yyyy-MM-dd");
+  return str_(v);
+}
+
+function cellTime_(v) {
+  if (Object.prototype.toString.call(v) === "[object Date]") return Utilities.formatDate(v, TZ, "HH:mm");
+  var s = str_(v);
+  var m = toMin_(s);
+  if (m < 0) return s;
+  return fmtMin_(m);
+}
+
+function yes_(v) {
+  var s = str_(v).toLowerCase();
+  if (s === "да") return true;
+  if (s === "true") return true;
+  if (s === "1") return true;
+  return false;
+}
+
+function yn_(b) {
+  return b ? "Да" : "";
+}
+
+/* ---------- люди ---------- */
+
+function personFromRow_(r, idx) {
+  return {
+    row: idx + 2,
+    ci: idx,
+    id: str_(r[0]),
+    name: str_(r[1]),
+    role: str_(r[2]),
+    seeAll: yes_(r[3]),
+    editAll: yes_(r[4]),
+    archive: yes_(r[5]),
+    addMgr: yes_(r[6]),
+    tg: str_(r[7]).toLowerCase(),
+    summary: yes_(r[8]),
+    active: str_(r[9]) !== "удалён",
+    created: str_(r[10]),
+    by: str_(r[11])
+  };
+}
+
+function personRow_(p) {
+  return [p.id, p.name, p.role, yn_(p.seeAll), yn_(p.editAll), yn_(p.archive), yn_(p.addMgr), p.tg, yn_(p.summary), p.active ? "активен" : "удалён", p.created, p.by];
+}
+
+function loadPeople_() {
+  var sh = ss_().getSheetByName(SH_PEOPLE);
+  if (!sh) throw new Error("not_setup");
+  var rows = readRows_(sh, H_PEOPLE.length);
+  var list = [];
+  for (var i = 0; i < rows.length; i++) {
+    if (str_(rows[i][0]) !== "") list.push(personFromRow_(rows[i], i));
+  }
+  return list;
+}
+
+function savePerson_(p) {
+  writeRow_(ss_().getSheetByName(SH_PEOPLE), p.row, personRow_(p));
+}
+
+function isKey_(key) {
+  if (typeof key !== "string") return false;
+  return /^[A-Za-z0-9_-]{32,128}$/.test(key);
+}
+
+function newKey_() {
+  return (Utilities.getUuid() + Utilities.getUuid()).split("-").join("");
+}
+
+function newId_(prefix) {
+  return prefix + now_().getTime().toString(36) + Utilities.getUuid().split("-")[0].slice(0, 4);
+}
+
+function load_(key) {
+  if (!isKey_(key)) return null;
+  var props = PropertiesService.getScriptProperties();
+  var all = props.getProperties();
+  var id = "";
+  for (var k in all) {
+    if (k.indexOf("K_") === 0) {
+      if (all[k] === key) id = k.slice(2);
+    }
+  }
+  if (id === "") return null;
+  var people = loadPeople_();
+  var u = null;
+  var byId = {};
+  for (var i = 0; i < people.length; i++) {
+    byId[people[i].id] = people[i];
+    if (people[i].id === id) u = people[i];
+  }
+  if (!u) return null;
+  if (!u.active) return null;
+  return { u: u, P: perms_(u), people: people, byId: byId, props: props, today: today_() };
+}
+
+function perms_(u) {
+  if (u.role === "owner") return { owner: true, seeAll: true, editAll: true, archive: true, addMgr: true };
+  if (u.role === "admin") {
+    return {
+      owner: false,
+      seeAll: u.editAll ? true : u.seeAll,
+      editAll: u.editAll,
+      archive: u.archive,
+      addMgr: u.addMgr
+    };
+  }
+  return { owner: false, seeAll: false, editAll: false, archive: false, addMgr: false };
+}
+
+function canEdit_(c, target, d) {
+  if (!target) return false;
+  if (!target.active) return false;
+  if (c.P.editAll) return true;
+  if (target.id !== c.u.id) return false;
+  return d >= c.today;
+}
+
+function canSeeEntry_(c, pid, d) {
+  if (pid === c.u.id) return true;
+  if (!c.P.seeAll) return false;
+  var target = c.byId[pid];
+  if (!target) return false;
+  if (!target.active) {
+    if (!c.P.archive) return false;
+    return d < c.today;
+  }
+  if (c.P.archive) return true;
+  return d >= addDays_(c.today, -1);
+}
+
+/* ---------- записи ---------- */
+
+function entryFromRow_(r, idx) {
+  return {
+    row: idx + 2,
+    id: str_(r[0]),
+    pid: str_(r[1]),
+    pname: str_(r[2]),
+    d: cellDate_(r[3]),
+    f: cellTime_(r[4]),
+    t: cellTime_(r[5]),
+    c: str_(r[6]),
+    created: str_(r[7]),
+    updated: str_(r[8]),
+    deleted: str_(r[9]),
+    by: str_(r[10])
+  };
+}
+
+function entryRow_(e) {
+  return [e.id, e.pid, e.pname, e.d, e.f, e.t, e.c, e.created, e.updated, e.deleted, e.by];
+}
+
+function loadEntries_() {
+  var sh = ss_().getSheetByName(SH_ENTRIES);
+  if (!sh) throw new Error("not_setup");
+  var rows = readRows_(sh, H_ENTRIES.length);
+  var list = [];
+  for (var i = 0; i < rows.length; i++) {
+    if (str_(rows[i][0]) !== "") list.push(entryFromRow_(rows[i], i));
+  }
+  return list;
+}
+
+function saveEntry_(e) {
+  writeRow_(ss_().getSheetByName(SH_ENTRIES), e.row, entryRow_(e));
+}
+
+function describe_(e) {
+  var s = e.f + "–" + e.t;
+  if (e.c !== "") s = s + " «" + e.c + "»";
+  return s;
+}
+
+function log_(actor, action, whom, date, was, now) {
+  appendRow_(ss_().getSheetByName(SH_LOG), [nowStr_(), actor, action, whom, date, was, now]);
+}
+
+function cleanText_(s, max) {
+  var t = str_(s).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  return t.slice(0, max);
+}
+
+/* ---------- sync ---------- */
+
+function handleSync_(c, body) {
+  var today = c.today;
+  var from = isDate_(body.from) ? body.from : addDays_(today, -1);
+  var to = isDate_(body.to) ? body.to : addDays_(today, 5);
+  if (to < from) {
+    var tmp = from;
+    from = to;
+    to = tmp;
+  }
+  if (daysBetween_(from, to) > MAX_RANGE_DAYS) to = addDays_(from, MAX_RANGE_DAYS);
+
+  var entries = loadEntries_();
+  var outE = [];
+  for (var i = 0; i < entries.length; i++) {
+    var e = entries[i];
+    if (e.deleted !== "") continue;
+    if (e.d < from) continue;
+    if (e.d > to) continue;
+    if (!canSeeEntry_(c, e.pid, e.d)) continue;
+    outE.push({ id: e.id, p: e.pid, d: e.d, f: e.f, t: e.t, c: e.c, u: e.updated });
+  }
+
+  var outP = [];
+  for (var j = 0; j < c.people.length; j++) {
+    var p = c.people[j];
+    var show = false;
+    if (p.id === c.u.id) show = true;
+    else if (c.P.seeAll) {
+      if (p.active) show = true;
+      else if (c.P.archive) show = true;
+    }
+    if (show) outP.push({ id: p.id, name: p.name, role: p.role, ci: p.ci, deleted: !p.active });
+  }
+
+  var res = {
+    ok: true,
+    today: today,
+    nowMin: nowMin_(),
+    me: { id: c.u.id, name: c.u.name, role: c.u.role, perms: c.P },
+    people: outP,
+    entries: outE,
+    manage: manageList_(c),
+    dayStart: DAY_START,
+    dayEnd: DAY_END
+  };
+  if (c.P.owner) res.settings = settings_(c);
+  return res;
+}
+
+function chatMap_(props) {
+  var raw = props.getProperty("TG_CHATS");
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch (e) { return {}; }
+}
+
+function tgStatus_(c, chats, p) {
+  if (p.tg === "") return "none";
+  if (chats[p.tg]) return "ok";
+  return "wait";
+}
+
+function manageList_(c) {
+  var out = [];
+  var chats = chatMap_(c.props);
+  for (var i = 0; i < c.people.length; i++) {
+    var p = c.people[i];
+    if (!p.active) continue;
+    if (c.P.owner) {
+      out.push({
+        id: p.id, name: p.name, role: p.role,
+        seeAll: p.seeAll, editAll: p.editAll, archive: p.archive, addMgr: p.addMgr,
+        tg: p.tg, tgStatus: tgStatus_(c, chats, p), summary: p.summary, ci: p.ci
+      });
+    } else if (c.P.addMgr) {
+      if (p.role === "manager") {
+        if (p.by === c.u.id) out.push({ id: p.id, name: p.name, role: p.role, ci: p.ci });
+      }
+    }
+  }
+  return out;
+}
+
+function settings_(c) {
+  var time = c.props.getProperty("SUMMARY_TIME");
+  if (!time) time = "09:00";
+  return { time: time, botName: BOT_NAME, botReady: !!c.props.getProperty("BOT_TOKEN") };
+}
+
+/* ---------- записи: сохранить / удалить ---------- */
+
+function handleSave_(c, body) {
+  var inp = body.entry;
+  if (!inp) return fail_("bad_entry");
+  var entries = loadEntries_();
+  var existing = null;
+  if (inp.id) {
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i].id === String(inp.id)) existing = entries[i];
+    }
+    if (!existing) return fail_("not_found");
+    if (existing.deleted !== "") return fail_("not_found");
+  }
+  var pid = existing ? existing.pid : String(inp.person);
+  var target = c.byId[pid];
+  if (!target) return fail_("bad_person");
+  if (!isDate_(inp.date)) return fail_("bad_date");
+  var d = inp.date;
+  if (daysBetween_(c.today, d) > 400) return fail_("bad_date");
+  if (daysBetween_(c.today, d) < -3700) return fail_("bad_date");
+  var f = toMin_(inp.from);
+  var t = toMin_(inp.to);
+  if (f < DAY_START) return fail_("bad_time");
+  if (t > DAY_END) return fail_("bad_time");
+  if (t <= f) return fail_("bad_time");
+  if (f % STEP !== 0) return fail_("bad_time");
+  if (t % STEP !== 0) return fail_("bad_time");
+  var text = cleanText_(inp.text, 200);
+
+  if (existing) {
+    if (!canEdit_(c, target, existing.d)) return fail_("no_rights");
+  }
+  if (!canEdit_(c, target, d)) return fail_("no_rights");
+
+  for (var k = 0; k < entries.length; k++) {
+    var o = entries[k];
+    if (o.deleted !== "") continue;
+    if (o.pid !== pid) continue;
+    if (o.d !== d) continue;
+    if (existing) {
+      if (o.id === existing.id) continue;
+    }
+    var of = toMin_(o.f);
+    var ot = toMin_(o.t);
+    if (f < ot) {
+      if (of < t) return { ok: false, error: "overlap", with: describe_(o) };
+    }
+  }
+
+  var stamp = nowStr_();
+  if (existing) {
+    var was = existing.d + " " + describe_(existing);
+    existing.d = d;
+    existing.f = fmtMin_(f);
+    existing.t = fmtMin_(t);
+    existing.c = text;
+    existing.updated = stamp;
+    existing.by = c.u.id;
+    saveEntry_(existing);
+    log_(c.u.name, "изменил запись", target.name, d, was, d + " " + describe_(existing));
+    return { ok: true, entry: { id: existing.id, p: pid, d: d, f: existing.f, t: existing.t, c: text, u: stamp } };
+  }
+  var fresh = {
+    row: 0, id: newId_("e"), pid: pid, pname: target.name, d: d,
+    f: fmtMin_(f), t: fmtMin_(t), c: text,
+    created: stamp, updated: stamp, deleted: "", by: c.u.id
+  };
+  var sh = ss_().getSheetByName(SH_ENTRIES);
+  var row = sh.getLastRow() + 1;
+  if (row < 2) row = 2;
+  fresh.row = row;
+  saveEntry_(fresh);
+  log_(c.u.name, "добавил запись", target.name, d, "", describe_(fresh));
+  return { ok: true, entry: { id: fresh.id, p: pid, d: d, f: fresh.f, t: fresh.t, c: text, u: stamp } };
+}
+
+function handleRemove_(c, body) {
+  var entries = loadEntries_();
+  var e = null;
+  for (var i = 0; i < entries.length; i++) {
+    if (entries[i].id === String(body.id)) e = entries[i];
+  }
+  if (!e) return fail_("not_found");
+  if (e.deleted !== "") return { ok: true };
+  var target = c.byId[e.pid];
+  if (!canEdit_(c, target, e.d)) return fail_("no_rights");
+  e.deleted = nowStr_();
+  e.updated = e.deleted;
+  e.by = c.u.id;
+  saveEntry_(e);
+  log_(c.u.name, "удалил запись", target.name, e.d, describe_(e), "");
+  return { ok: true };
+}
+
+function handleJournal_(c, body) {
+  if (!c.P.archive) return fail_("no_rights");
+  var limit = Number(body.limit);
+  if (!limit) limit = 150;
+  if (limit > 400) limit = 400;
+  var sh = ss_().getSheetByName(SH_LOG);
+  var last = sh.getLastRow();
+  var out = [];
+  if (last >= 2) {
+    var start = last - limit + 1;
+    if (start < 2) start = 2;
+    var rows = sh.getRange(start, 1, last - start + 1, H_LOG.length).getValues();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var r = rows[i];
+      out.push({ t: str_(r[0]), who: str_(r[1]), act: str_(r[2]), whom: str_(r[3]), d: cellDate_(r[4]), was: str_(r[5]), now: str_(r[6]) });
+    }
+  }
+  return { ok: true, rows: out };
+}
+
+/* ---------- люди: управление ---------- */
+
+function cleanName_(s) {
+  return cleanText_(s, 40);
+}
+
+function normTg_(s) {
+  var t = str_(s).trim().toLowerCase();
+  t = t.replace(/^https?:\/\/t\.me\//, "");
+  t = t.replace(/^https?:\/\/telegram\.me\//, "");
+  t = t.replace(/^@/, "");
+  return t;
+}
+
+function validTg_(t) {
+  if (t === "") return true;
+  return /^[a-z0-9_]{4,32}$/.test(t);
+}
+
+function handleAddPerson_(c, body) {
+  var role = String(body.role);
+  if (c.P.owner) {
+    if (role !== "admin") {
+      if (role !== "manager") return fail_("bad_role");
+    }
+  } else {
+    if (!c.P.addMgr) return fail_("no_rights");
+    if (role !== "manager") return fail_("no_rights");
+  }
+  var name = cleanName_(body.name);
+  if (name === "") return fail_("bad_name");
+  var tg = "";
+  if (c.P.owner) {
+    tg = normTg_(body.telegram);
+    if (!validTg_(tg)) return fail_("bad_telegram");
+  }
+  var sh = ss_().getSheetByName(SH_PEOPLE);
+  var row = sh.getLastRow() + 1;
+  if (row < 2) row = 2;
+  var p = {
+    row: row, ci: row - 2, id: newId_("p"), name: name, role: role,
+    seeAll: role === "admin", editAll: false, archive: false, addMgr: false,
+    tg: tg, summary: false, active: true, created: nowStr_(), by: c.u.id
+  };
+  savePerson_(p);
+  var key = newKey_();
+  c.props.setProperty("K_" + p.id, key);
+  log_(c.u.name, "добавил человека", name, "", "", role === "admin" ? "админ" : "менеджер");
+  return { ok: true, id: p.id, key: key };
+}
+
+function permsText_(p) {
+  var a = [];
+  if (p.seeAll) a.push("видит всех");
+  if (p.editAll) a.push("редактирует всех");
+  if (p.archive) a.push("архив и журнал");
+  if (p.addMgr) a.push("добавляет менеджеров");
+  if (a.length === 0) return "без прав";
+  return a.join(", ");
+}
+
+function roleText_(p) {
+  if (p.role === "owner") return "владелец";
+  if (p.role === "admin") return "админ";
+  return "менеджер";
+}
+
+function handleUpdatePerson_(c, body) {
+  if (!c.P.owner) return fail_("no_rights");
+  var p = c.byId[String(body.id)];
+  if (!p) return fail_("bad_person");
+  if (!p.active) return fail_("bad_person");
+  var before = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет");
+
+  if (body.name !== undefined) {
+    var name = cleanName_(body.name);
+    if (name === "") return fail_("bad_name");
+    p.name = name;
+  }
+  if (body.telegram !== undefined) {
+    var tg = normTg_(body.telegram);
+    if (!validTg_(tg)) return fail_("bad_telegram");
+    p.tg = tg;
+  }
+  if (body.summary !== undefined) p.summary = body.summary === true;
+  if (p.role !== "owner") {
+    if (body.role !== undefined) {
+      var role = String(body.role);
+      if (role !== "admin") {
+        if (role !== "manager") return fail_("bad_role");
+      }
+      p.role = role;
+    }
+    if (body.perms) {
+      p.seeAll = body.perms.seeAll === true;
+      p.editAll = body.perms.editAll === true;
+      p.archive = body.perms.archive === true;
+      p.addMgr = body.perms.addMgr === true;
+      if (p.editAll) p.seeAll = true;
+    }
+    if (p.role === "manager") {
+      p.seeAll = false;
+      p.editAll = false;
+      p.archive = false;
+      p.addMgr = false;
+      p.summary = false;
+    }
+  }
+  savePerson_(p);
+  var after = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет");
+  if (after !== before) log_(c.u.name, "изменил человека", p.name, "", before, after);
+  return { ok: true };
+}
+
+function handleRemovePerson_(c, body) {
+  if (!c.P.owner) return fail_("no_rights");
+  var p = c.byId[String(body.id)];
+  if (!p) return fail_("bad_person");
+  if (p.role === "owner") return fail_("bad_person");
+  if (!p.active) return { ok: true };
+  p.active = false;
+  p.summary = false;
+  savePerson_(p);
+  c.props.deleteProperty("K_" + p.id);
+  log_(c.u.name, "удалил человека", p.name, "", roleText_(p), "");
+  return { ok: true };
+}
+
+function handleReissue_(c, body) {
+  if (!c.P.owner) return fail_("no_rights");
+  var p = c.byId[String(body.id)];
+  if (!p) return fail_("bad_person");
+  if (!p.active) return fail_("bad_person");
+  var key = newKey_();
+  c.props.setProperty("K_" + p.id, key);
+  log_(c.u.name, "перевыпустил ссылку", p.name, "", "", "");
+  return { ok: true, key: key };
+}
+
+function handleGetLink_(c, body) {
+  var p = c.byId[String(body.id)];
+  if (!p) return fail_("bad_person");
+  if (!p.active) return fail_("bad_person");
+  var allowed = false;
+  if (c.P.owner) allowed = true;
+  else if (c.P.addMgr) {
+    if (p.role === "manager") {
+      if (p.by === c.u.id) allowed = true;
+    }
+  }
+  if (!allowed) return fail_("no_rights");
+  var key = c.props.getProperty("K_" + p.id);
+  if (!key) return fail_("bad_person");
+  return { ok: true, key: key };
+}
+
+/* ---------- настройки и Telegram ---------- */
+
+function handleSaveSettings_(c, body) {
+  if (!c.P.owner) return fail_("no_rights");
+  var m = toMin_(str_(body.time));
+  if (m < 0) return fail_("bad_time");
+  if (m % 5 !== 0) return fail_("bad_time");
+  c.props.setProperty("SUMMARY_TIME", fmtMin_(m));
+  installTriggers_();
+  log_(c.u.name, "изменил время сводки", "", "", "", fmtMin_(m));
+  return { ok: true };
+}
+
+function handleTgRefresh_(c, body) {
+  if (!c.P.owner) return fail_("no_rights");
+  if (!c.props.getProperty("BOT_TOKEN")) return fail_("no_token");
+  var r = pollTelegram_();
+  return { ok: r.ok, error: r.ok ? undefined : "tg_error" };
+}
+
+function handleSummaryNow_(c, body) {
+  if (!c.P.owner) return fail_("no_rights");
+  if (!c.props.getProperty("BOT_TOKEN")) return fail_("no_token");
+  var r = sendSummaryCore_();
+  return { ok: true, sent: r.sent, noChat: r.noChat, failed: r.failed };
+}
+
+function tgCall_(method, payload) {
+  var token = PropertiesService.getScriptProperties().getProperty("BOT_TOKEN");
+  if (!token) return { ok: false, description: "no_token" };
+  try {
+    var res = UrlFetchApp.fetch("https://api.telegram.org/bot" + token + "/" + method, {
+      method: "post",
+      payload: payload,
+      muteHttpExceptions: true
+    });
+    return JSON.parse(res.getContentText());
+  } catch (e) {
+    return { ok: false, description: "network" };
+  }
+}
+
+function pollTelegram_() {
+  var props = PropertiesService.getScriptProperties();
+  if (!props.getProperty("BOT_TOKEN")) return { ok: false };
+  var offset = Number(props.getProperty("TG_OFFSET"));
+  if (!offset) offset = 0;
+  var map = chatMap_(props);
+  var found = [];
+  var okAll = true;
+  for (var round = 0; round < 5; round++) {
+    var r = tgCall_("getUpdates", { offset: offset, limit: 100, timeout: 0 });
+    if (!r.ok) {
+      okAll = false;
+      break;
+    }
+    var list = r.result;
+    if (!list) break;
+    if (list.length === 0) break;
+    for (var i = 0; i < list.length; i++) {
+      var up = list[i];
+      if (up.update_id >= offset) offset = up.update_id + 1;
+      var msg = up.message;
+      if (!msg) continue;
+      if (!msg.chat) continue;
+      if (msg.chat.type !== "private") continue;
+      if (!msg.from) continue;
+      if (!msg.from.username) continue;
+      var uname = String(msg.from.username).toLowerCase();
+      if (map[uname] !== String(msg.chat.id)) {
+        map[uname] = String(msg.chat.id);
+        found.push(uname);
+      }
+    }
+    if (list.length < 100) break;
+  }
+  props.setProperty("TG_OFFSET", String(offset));
+  props.setProperty("TG_CHATS", JSON.stringify(map));
+  props.setProperty("TG_LAST", String(now_().getTime()));
+  if (found.length > 0) {
+    var people = loadPeople_();
+    for (var k = 0; k < people.length; k++) {
+      var p = people[k];
+      if (!p.active) continue;
+      if (p.tg === "") continue;
+      if (found.indexOf(p.tg) !== -1) {
+        tgCall_("sendMessage", { chat_id: map[p.tg], text: "Готово, вы подключены к календарю занятости. Сводка будет приходить сюда, когда владелец включит её для вас." });
+      }
+    }
+  }
+  return { ok: okAll };
+}
+
+function collectTelegram() {
+  pollTelegram_();
+}
+
+function weekdayShort_(ds) {
+  return ["вс", "пн", "вт", "ср", "чт", "пт", "сб"][utcOf_(ds, 0).getUTCDay()];
+}
+
+function monthGen_(ds) {
+  return ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"][Number(ds.slice(5, 7)) - 1];
+}
+
+function summaryText_(people, entries, today, nowM) {
+  var lines = [];
+  lines.push("Занятость на сегодня — " + weekdayShort_(today) + ", " + Number(today.slice(8, 10)) + " " + monthGen_(today));
+  var any = false;
+  for (var i = 0; i < people.length; i++) {
+    var p = people[i];
+    if (!p.active) continue;
+    if (p.role !== "manager") continue;
+    any = true;
+    var mine = [];
+    for (var j = 0; j < entries.length; j++) {
+      var e = entries[j];
+      if (e.deleted !== "") continue;
+      if (e.pid !== p.id) continue;
+      if (e.d !== today) continue;
+      mine.push(e);
+    }
+    mine.sort(function (a, b) { return toMin_(a.f) - toMin_(b.f); });
+    lines.push("");
+    if (mine.length === 0) {
+      lines.push(p.name + " — свободен весь день");
+      continue;
+    }
+    var busyUntil = -1;
+    for (var m = 0; m < mine.length; m++) {
+      if (toMin_(mine[m].f) <= nowM) {
+        if (nowM < toMin_(mine[m].t)) busyUntil = toMin_(mine[m].t);
+      }
+    }
+    var head = p.name;
+    if (busyUntil >= 0) head = head + " — сейчас занят до " + fmtMin_(busyUntil);
+    lines.push(head);
+    for (var n = 0; n < mine.length; n++) {
+      lines.push(mine[n].f + "–" + mine[n].t + (mine[n].c === "" ? "" : " " + mine[n].c));
+    }
+  }
+  if (!any) lines.push("", "Менеджеров пока нет.");
+  return lines.join("\n");
+}
+
+function splitText_(text, max) {
+  if (text.length <= max) return [text];
+  var parts = [];
+  var cur = "";
+  var blocks = text.split("\n\n");
+  for (var i = 0; i < blocks.length; i++) {
+    var next = cur === "" ? blocks[i] : cur + "\n\n" + blocks[i];
+    if (next.length > max) {
+      if (cur !== "") parts.push(cur);
+      cur = blocks[i].slice(0, max);
+    } else {
+      cur = next;
+    }
+  }
+  if (cur !== "") parts.push(cur);
+  return parts;
+}
+
+function sendSummaryCore_() {
+  var props = PropertiesService.getScriptProperties();
+  pollTelegram_();
+  var map = chatMap_(props);
+  var people = loadPeople_();
+  var entries = loadEntries_();
+  var text = summaryText_(people, entries, today_(), nowMin_());
+  var parts = splitText_(text, 3800);
+  var sent = 0;
+  var noChat = 0;
+  var failed = 0;
+  for (var i = 0; i < people.length; i++) {
+    var p = people[i];
+    if (!p.active) continue;
+    if (!p.summary) continue;
+    if (p.role === "manager") continue;
+    var chat = p.tg === "" ? "" : map[p.tg];
+    if (!chat) {
+      noChat++;
+      continue;
+    }
+    var ok = true;
+    for (var k = 0; k < parts.length; k++) {
+      var r = tgCall_("sendMessage", { chat_id: chat, text: parts[k] });
+      if (!r.ok) ok = false;
+    }
+    if (ok) sent++;
+    else failed++;
+  }
+  return { sent: sent, noChat: noChat, failed: failed };
+}
+
+function sendDailySummary() {
+  sendSummaryCore_();
+}
+
+/* ---------- триггеры ---------- */
+
+function installTriggers_() {
+  var props = PropertiesService.getScriptProperties();
+  var time = props.getProperty("SUMMARY_TIME");
+  if (!time) time = "09:00";
+  var mins = toMin_(time);
+  var mskNoon = new Date(utcOf_(today_(), 0).getTime() + (mins - 180) * 60000);
+  var h = Number(Utilities.formatDate(mskNoon, Session.getScriptTimeZone(), "H"));
+  var mi = Number(Utilities.formatDate(mskNoon, Session.getScriptTimeZone(), "m"));
+  var all = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < all.length; i++) {
+    var fn = all[i].getHandlerFunction();
+    if (fn === "sendDailySummary") ScriptApp.deleteTrigger(all[i]);
+    if (fn === "collectTelegram") ScriptApp.deleteTrigger(all[i]);
+  }
+  ScriptApp.newTrigger("sendDailySummary").timeBased().everyDays(1).atHour(h).nearMinute(mi).create();
+  ScriptApp.newTrigger("collectTelegram").timeBased().everyMinutes(10).create();
+}
+
+/* ---------- меню и первичная настройка ---------- */
+
+function onOpen() {
+  try {
+    SpreadsheetApp.getUi()
+      .createMenu("Календарь")
+      .addItem("1. Первичная настройка", "setup")
+      .addItem("2. Показать мою ссылку", "showOwnerLink")
+      .addItem("Указать токен бота", "setBotToken")
+      .addToUi();
+  } catch (e) {}
+}
+
+function say_(msg) {
+  try {
+    SpreadsheetApp.getUi().alert(msg);
+  } catch (e) {
+    Logger.log(msg);
+  }
+}
+
+function ask_(title, msg) {
+  try {
+    var ui = SpreadsheetApp.getUi();
+    var r = ui.prompt(title, msg, ui.ButtonSet.OK_CANCEL);
+    if (r.getSelectedButton() !== ui.Button.OK) return null;
+    return String(r.getResponseText()).trim();
+  } catch (e) {
+    return null;
+  }
+}
+
+function setup() {
+  var ss = ss_();
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty("SS_ID", ss.getId());
+  var sheets = ss.getSheets();
+  if (sheets.length === 1) {
+    var only = sheets[0];
+    if (only.getLastRow() === 0) {
+      if (only.getName() !== SH_PEOPLE) only.setName(SH_PEOPLE);
+    }
+  }
+  ensureSheet_(ss, SH_PEOPLE, H_PEOPLE);
+  ensureSheet_(ss, SH_ENTRIES, H_ENTRIES);
+  ensureSheet_(ss, SH_LOG, H_LOG);
+
+  var people = loadPeople_();
+  var hasOwner = false;
+  for (var i = 0; i < people.length; i++) {
+    if (people[i].role === "owner") hasOwner = true;
+  }
+  if (!hasOwner) {
+    var row = ss.getSheetByName(SH_PEOPLE).getLastRow() + 1;
+    if (row < 2) row = 2;
+    var owner = {
+      row: row, ci: row - 2, id: newId_("p"), name: "Артем", role: "owner",
+      seeAll: true, editAll: true, archive: true, addMgr: true,
+      tg: "", summary: false, active: true, created: nowStr_(), by: ""
+    };
+    savePerson_(owner);
+    props.setProperty("K_" + owner.id, newKey_());
+    log_("система", "создан владелец", owner.name, "", "", "");
+  }
+  if (!props.getProperty("SUMMARY_TIME")) props.setProperty("SUMMARY_TIME", "09:00");
+  installTriggers_();
+
+  if (!props.getProperty("BOT_TOKEN")) setBotToken();
+  say_("Таблица подготовлена. Следующий шаг: «Развернуть» → «Новое развертывание» → «Веб-приложение». Потом в меню «Календарь» выберите «2. Показать мою ссылку».");
+}
+
+function setBotToken() {
+  var t = ask_("Токен Telegram-бота", "Вставьте токен бота (его выдал @BotFather) и нажмите OK. Токен сохранится в защищённых свойствах скрипта, в таблице его не будет.");
+  if (t === null) return;
+  if (t === "") return;
+  if (!/^\d{5,}:[A-Za-z0-9_-]{25,}$/.test(t)) {
+    say_("Токен выглядит неверно. Он должен быть вида 123456789:AA... Попробуйте ещё раз: меню «Календарь» → «Указать токен бота».");
+    return;
+  }
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty("BOT_TOKEN", t);
+  props.deleteProperty("TG_OFFSET");
+  tgCall_("deleteWebhook", {});
+  var me = tgCall_("getMe", {});
+  if (me.ok) {
+    say_("Бот подключён: @" + me.result.username + ".");
+  } else {
+    props.deleteProperty("BOT_TOKEN");
+    say_("Telegram не принял токен. Проверьте, что скопировали его целиком, и повторите.");
+  }
+}
+
+function esc_(s) {
+  return String(s).split(AMP).join(AMP + "amp;").split("<").join(AMP + "lt;").split('"').join(AMP + "quot;");
+}
+
+function ownerLink_() {
+  var props = PropertiesService.getScriptProperties();
+  var people = loadPeople_();
+  var id = "";
+  for (var i = 0; i < people.length; i++) {
+    if (people[i].role === "owner") id = people[i].id;
+  }
+  if (id === "") return "";
+  var key = props.getProperty("K_" + id);
+  var url = ScriptApp.getService().getUrl();
+  if (!url) return "";
+  url = url.replace(/\/dev$/, "/exec");
+  return SITE_URL + "#u=" + encodeURIComponent(url) + AMP + "k=" + key;
+}
+
+function showOwnerLink() {
+  var link = ownerLink_();
+  if (link === "") {
+    say_("Ссылки пока нет. Сначала выполните «1. Первичная настройка» и «Развернуть → Новое развертывание → Веб-приложение», потом повторите.");
+    return;
+  }
+  try {
+    var html = HtmlService.createHtmlOutput(
+      '<div style="font-family:Arial,sans-serif;font-size:14px">' +
+      "<p>Ваша личная ссылка. Скопируйте её (поле выделено) и откройте на телефоне и компьютере. Никому её не отправляйте.</p>" +
+      '<textarea id="l" style="width:100%;height:150px" onfocus="this.select()">' + esc_(link) + "</textarea>" +
+      "</div>"
+    ).setWidth(480).setHeight(260);
+    SpreadsheetApp.getUi().showModalDialog(html, "Ваша ссылка на календарь");
+  } catch (e) {
+    Logger.log(link);
+    say_("Не удалось показать окно. Ссылка записана в журнал выполнения (Вид → Журналы).");
+  }
+}

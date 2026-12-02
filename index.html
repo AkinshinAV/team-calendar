@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#E3E6E8">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Занятость">
+  <meta name="description" content="Общий календарь занятости сотрудников">
+  <title>Календарь занятости</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" href="./favicon.png">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="top" id="top" hidden>
+      <div class="title-row">
+        <h1>Занятость</h1>
+        <div class="title-right">
+          <span class="sync-status" id="syncStatus" hidden></span>
+          <button class="menu-btn" id="menuBtn" type="button" aria-label="Меню">⋯</button>
+        </div>
+      </div>
+      <div class="nav-row">
+        <button class="nav-btn" id="prevBtn" type="button" aria-label="Назад">‹</button>
+        <div class="day-label" id="dayLabel"></div>
+        <button class="nav-btn" id="nextBtn" type="button" aria-label="Вперёд">›</button>
+        <button class="today-btn" id="todayBtn" type="button">Сегодня</button>
+      </div>
+      <div class="person-pick" id="personPick" hidden>
+        <select id="personSel" aria-label="Сотрудник"></select>
+        <span class="badge" id="roBadge" hidden>Просмотр</span>
+      </div>
+      <div class="strip" id="strip"></div>
+    </header>
+
+    <div id="hints"></div>
+    <div class="connect" id="connect" hidden></div>
+    <div class="board-wrap" id="boardWrap" hidden><div class="board" id="board"></div></div>
+  </div>
+  <button class="fab" id="fab" type="button" hidden>＋ Занят</button>
+  <div id="modalRoot"></div>
+  <div class="toast" id="toast" hidden></div>
+  <script src="./app.js"></script>
+</body>
+</html>

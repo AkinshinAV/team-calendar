@@ -1,0 +1,844 @@
+(function () {
+  "use strict";
+
+  /* ---------- утилиты ---------- */
+  const $ = (s) => document.querySelector(s);
+  const DOW = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+  const MON = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+  const MON_LONG = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+  const COLORS = ["#2F5D4A", "#A33B32", "#B7791F", "#3E5C7A", "#7A4B6B", "#2B7A7A", "#6B7A2F", "#8A5A3C", "#4A545B"];
+  const SYNC_MS = 20000;
+  const DAY_START = 540, DAY_END = 1200;
+
+  function el(tag, props, ...kids) {
+    const n = document.createElement(tag);
+    if (props) for (const k in props) {
+      const v = props[k];
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") n.className = v;
+      else if (k === "text") n.textContent = v;
+      else if (k === "style") n.style.cssText = v;
+      else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+      else if (k === "value") n.value = v;
+      else n.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat()) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    }
+    return n;
+  }
+  const pad = (n) => (n < 10 ? "0" + n : String(n));
+  const fmtMin = (m) => pad(Math.floor(m / 60)) + ":" + pad(m % 60);
+  const toMin = (s) => { const m = /^(\d{1,2}):(\d{2})$/.exec(s || ""); return m ? Number(m[1]) * 60 + Number(m[2]) : -1; };
+  const utc = (ds, n = 0) => { const p = ds.split("-"); return new Date(Date.UTC(+p[0], +p[1] - 1, +p[2] + n)); };
+  const addDays = (ds, n) => utc(ds, n).toISOString().slice(0, 10);
+  const dow = (ds) => utc(ds).getUTCDay();
+  const dayNum = (ds) => Number(ds.slice(8, 10));
+  const monShort = (ds) => MON[Number(ds.slice(5, 7)) - 1];
+  const monLong = (ds) => MON_LONG[Number(ds.slice(5, 7)) - 1];
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const durText = (m) => { const h = Math.floor(m / 60), r = m % 60; return (h ? h + " ч" : "") + (h && r ? " " : "") + (r ? r + " мин" : ""); };
+  const tint = (hex, a) => {
+    const n = parseInt(hex.slice(1), 16), bg = [247, 246, 243], c = [n >> 16, (n >> 8) & 255, n & 255];
+    return "rgb(" + c.map((v, i) => Math.round(bg[i] + (v - bg[i]) * a)).join(",") + ")";
+  };
+  const colorOf = (ci) => COLORS[(ci || 0) % COLORS.length];
+  const isIos = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isStandalone = () => window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+  const isWide = () => window.matchMedia("(min-width: 900px)").matches;
+
+  const ERR = {
+    forbidden: "Доступ отключён или ссылка устарела",
+    no_rights: "Нет прав на это действие",
+    overlap: "Это время уже занято",
+    bad_time: "Проверьте время: с 9:00 до 20:00, шаг 5 минут",
+    bad_date: "Неверная дата",
+    bad_name: "Введите имя",
+    bad_telegram: "Telegram-username: 4–32 символа, латиница, цифры и _",
+    bad_person: "Человек не найден",
+    bad_role: "Неверная роль",
+    not_found: "Запись не найдена, обновите страницу",
+    no_token: "Токен бота ещё не указан в таблице",
+    tg_error: "Telegram не ответил, попробуйте позже",
+    bad_response: "Нет связи с таблицей",
+    network: "Нет связи"
+  };
+  const errText = (code) => ERR[code] || "Ошибка: " + code;
+
+  /* ---------- состояние ---------- */
+  const LS_CFG = "tc-cfg", LS_CACHE = "tc-cache", LS_PERSON = "tc-person", LS_HINT = "tc-hint-off";
+  let cfg = null;
+  let data = null;
+  let fetchedAt = 0;
+  let view = { date: null, start: null, person: "self" };
+  let syncing = false, syncQueued = false;
+  let openedViaLink = false;
+  let lastSig = "";
+
+  const todayStr = () => (data ? data.today : new Date().toISOString().slice(0, 10));
+  const me = () => data && data.me;
+  const personById = (id) => data && data.people.find((p) => p.id === id);
+
+  function loadCfg() { try { const c = JSON.parse(localStorage.getItem(LS_CFG)); if (c && c.url && c.key) cfg = c; } catch (e) {} }
+  function saveCfg(c) { cfg = c; localStorage.setItem(LS_CFG, JSON.stringify(c)); }
+
+  function parseLink(text) {
+    if (!text) return null;
+    try {
+      const i = text.indexOf("#");
+      const q = new URLSearchParams(i === -1 ? text : text.slice(i + 1));
+      const url = (q.get("u") || "").trim(), key = (q.get("k") || "").trim();
+      const okUrl = /^https:\/\/script\.google(usercontent)?\.com\/.+\/exec$/.test(url) || /^http:\/\/(localhost|127\.0\.0\.1):\d+\/exec$/.test(url);
+      if (okUrl && /^[A-Za-z0-9_-]{32,128}$/.test(key)) return { url, key };
+    } catch (e) {}
+    return null;
+  }
+  const linkFor = (key) => location.origin + location.pathname + "#u=" + encodeURIComponent(cfg.url) + "&k=" + key;
+  const personalLink = () => (cfg ? linkFor(cfg.key) : "");
+
+  async function post(payload, timeout = 30000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(cfg.url, {
+        method: "POST", mode: "cors", redirect: "follow", signal: ctrl.signal,
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(Object.assign({ key: cfg.key }, payload))
+      });
+      const text = await res.text();
+      try { return JSON.parse(text); } catch (e) { return { ok: false, error: "bad_response" }; }
+    } catch (e) {
+      return { ok: false, error: "network" };
+    } finally { clearTimeout(timer); }
+  }
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+    try {
+      const ta = el("textarea", { style: "position:fixed;opacity:0;left:0;top:0" });
+      ta.value = text; document.body.append(ta); ta.focus(); ta.select();
+      const ok = document.execCommand("copy"); ta.remove(); return ok;
+    } catch (e) { return false; }
+  }
+  let toastTimer = 0;
+  function toast(text) {
+    const t = $("#toast"); t.textContent = text; t.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+  }
+
+  /* ---------- синхронизация ---------- */
+  function setStatus(kind, text) {
+    const s = $("#syncStatus");
+    s.hidden = !text; s.textContent = text || ""; s.className = "sync-status" + (kind === "err" ? " err" : "");
+  }
+
+  async function syncNow() {
+    if (!cfg) return;
+    if (syncing) { syncQueued = true; return; }
+    if (!navigator.onLine) { setStatus("err", "Офлайн"); return; }
+    syncing = true;
+    const res = await post({ action: "sync", from: view.start || undefined, to: view.start ? addDays(view.start, 6) : undefined });
+    syncing = false;
+    if (!res.ok) {
+      if (res.error === "forbidden") { showForbidden(); return; }
+      setStatus("err", res.error === "network" ? "Нет связи" : "Ошибка");
+      return;
+    }
+    setStatus("ok", "");
+    applyData(res);
+    if (syncQueued) { syncQueued = false; syncNow(); }
+  }
+
+  function applyData(res) {
+    const first = !data;
+    data = res; fetchedAt = Date.now();
+    try { localStorage.setItem(LS_CACHE, JSON.stringify(res)); } catch (e) {}
+    if (first) initView();
+    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings]);
+    if (sig === lastSig) return;
+    lastSig = sig;
+    renderAll();
+    if (modalStack.length && modalRefresh) modalRefresh();
+  }
+
+  function initView() {
+    const t = todayStr();
+    view.date = t; view.start = addDays(t, -1);
+    let p = "self";
+    try { p = localStorage.getItem(LS_PERSON) || "self"; } catch (e) {}
+    view.person = p;
+  }
+
+  /* ---------- права (зеркало серверных, только для интерфейса) ---------- */
+  function canEdit(pid, date) {
+    const m = me(); if (!m) return false;
+    const p = personById(pid); if (!p || p.deleted) return false;
+    if (m.perms.editAll) return true;
+    return pid === m.id && date >= todayStr();
+  }
+  const canSeeOthers = () => me().perms.seeAll && data.people.length > 1;
+  function minDate() {
+    if (view.person === "self" || view.person === me().id) return "0000-00-00";
+    if (me().perms.archive) return "0000-00-00";
+    return addDays(todayStr(), -1);
+  }
+  function viewPerson() {
+    if (view.person === "self") return me().id;
+    if (view.person === "all") return "all";
+    return personById(view.person) ? view.person : me().id;
+  }
+  const mode = () => (isWide() && viewPerson() !== "all" ? "week" : "day");
+
+  /* ---------- отрисовка ---------- */
+  function renderAll() {
+    if (!data) return;
+    $("#top").hidden = false; $("#boardWrap").hidden = false; $("#connect").hidden = true;
+    renderTop(); renderBoard(); renderHints(); renderFab();
+  }
+
+  function dayCaption(d) {
+    const t = todayStr();
+    if (d === t) return "сегодня";
+    if (d === addDays(t, -1)) return "вчера";
+    if (d === addDays(t, 1)) return "завтра";
+    return d < t ? "архив" : "";
+  }
+
+  function renderTop() {
+    const t = todayStr(), md = mode(), pickable = canSeeOthers();
+    const sel = $("#personSel");
+    sel.hidden = !pickable;
+    if (pickable) {
+      const cur = viewPerson(), m = me();
+      sel.replaceChildren();
+      sel.append(el("option", { value: m.id, text: "Я — " + m.name }));
+      data.people.filter((p) => p.id !== m.id && !p.deleted).forEach((p) => sel.append(el("option", { value: p.id, text: p.name })));
+      sel.append(el("option", { value: "all", text: "Все сотрудники" }));
+      const gone = data.people.filter((p) => p.deleted);
+      if (gone.length) {
+        const g = el("optgroup", { label: "Удалённые (архив)" });
+        gone.forEach((p) => g.append(el("option", { value: p.id, text: p.name })));
+        sel.append(g);
+      }
+      sel.value = cur;
+    }
+    const lab = $("#dayLabel"); lab.replaceChildren();
+    if (md === "week") {
+      const a = view.start, b = addDays(view.start, 6);
+      const same = a.slice(5, 7) === b.slice(5, 7);
+      lab.append(el("b", { text: dayNum(a) + (same ? "" : " " + monShort(a)) + " – " + dayNum(b) + " " + monShort(b) }));
+      lab.append(el("span", { text: b < t ? "архив" : "\u00a0" }));
+    } else {
+      const d = view.date;
+      lab.append(el("b", { text: cap(DOW[dow(d)]) + ", " + dayNum(d) + " " + monLong(d) }));
+      lab.append(el("span", { text: dayCaption(d) || "\u00a0" }));
+    }
+    const lim = minDate();
+    const prevTarget = md === "week" ? addDays(view.start, -7) : addDays(view.date, -1);
+    $("#prevBtn").disabled = md === "week" ? addDays(prevTarget, 6) < lim : prevTarget < lim;
+    const onToday = md === "week" ? view.start === addDays(t, -1) : (view.date === t && view.start === addDays(t, -1));
+    $("#todayBtn").disabled = onToday;
+    const strip = $("#strip"); strip.replaceChildren();
+    strip.hidden = md !== "day";
+    if (md === "day") {
+      const vp = viewPerson();
+      for (let i = 0; i < 7; i++) {
+        const d = addDays(view.start, i);
+        const has = data.entries.some((e) => e.d === d && (vp === "all" || e.p === vp));
+        strip.append(el("button", {
+          type: "button", class: "chip" + (d === view.date ? " sel" : "") + (d === t ? " today" : "") + (d < t ? " past" : ""),
+          disabled: d < lim, onclick: () => setDate(d)
+        }, el("span", { text: DOW[dow(d)] }), el("b", { text: dayNum(d) }), has ? el("i") : null));
+      }
+    }
+    renderPickRow();
+  }
+
+  function renderPickRow() {
+    const badge = $("#roBadge"), vp = viewPerson();
+    let ro;
+    if (mode() === "week") ro = !Array.from({ length: 7 }, (_, i) => addDays(view.start, i)).some((d) => canEdit(vp, d));
+    else if (vp === "all") ro = !data.people.some((p) => canEdit(p.id, view.date));
+    else ro = !canEdit(vp, view.date);
+    badge.hidden = !ro;
+    badge.textContent = "Только просмотр";
+    $("#personPick").hidden = $("#personSel").hidden && !ro;
+  }
+
+  const busyMinutes = (list) => list.reduce((s, e) => s + (toMin(e.t) - toMin(e.f)), 0);
+  const nowMinutes = () => (data ? data.nowMin + (Date.now() - fetchedAt) / 60000 : 0);
+
+  function renderBoard() {
+    const board = $("#board"); board.replaceChildren();
+    const md = mode(), vp = viewPerson(), t = todayStr();
+    const cols = [];
+    if (md === "week") {
+      for (let i = 0; i < 7; i++) {
+        const d = addDays(view.start, i);
+        cols.push({ date: d, pid: vp, head: cap(DOW[dow(d)]) + ", " + dayNum(d), today: d === t });
+      }
+    } else if (vp === "all") {
+      const m = me();
+      const people = data.people.filter((p) => !p.deleted || data.entries.some((e) => e.p === p.id && e.d === view.date));
+      people.sort((a, b) => (a.id === m.id ? -1 : b.id === m.id ? 1 : a.ci - b.ci));
+      people.forEach((p) => cols.push({ date: view.date, pid: p.id, person: p, head: p.name }));
+    } else {
+      cols.push({ date: view.date, pid: vp, head: cap(DOW[dow(view.date)]) + ", " + dayNum(view.date), today: view.date === t });
+    }
+    board.classList.toggle("many", md === "day" && cols.length > 3);
+
+    const gb = el("div", { class: "gbody" });
+    for (let h = 9; h <= 20; h++) gb.append(el("span", { text: pad(h) + ":00", style: "top:" + ((h - 9) * 100 / 11) + "%" }));
+    const gut = el("div", { class: "gutter" }, el("div", { class: "gh" }), gb);
+    const colsEl = el("div", { class: "cols" });
+    const hourPx = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--hour")) || 56;
+
+    cols.forEach((c) => {
+      const p = personById(c.pid), ci = p ? p.ci : 0, color = colorOf(ci);
+      const list = data.entries.filter((e) => e.p === c.pid && e.d === c.date).sort((a, b) => toMin(a.f) - toMin(b.f));
+      const editable = canEdit(c.pid, c.date);
+      const bm = busyMinutes(list);
+      const head = el("div", { class: "ch" + (c.today ? " today" : "") });
+      if (c.person) head.append(el("b", {}, el("i", { class: "dot", style: "background:" + color }), c.head));
+      else head.append(el("b", { text: c.head }));
+      head.append(el("span", { text: bm ? "занят " + durText(bm) : (c.person ? "свободен" : monLong(c.date)) }));
+      const body = el("div", { class: "cb" });
+      const col = el("div", { class: "col" + (c.date < t ? " past" : "") + (editable ? " editable" : "") }, head, body);
+      list.forEach((e) => {
+        const f = toMin(e.f), tt = toMin(e.t), hgt = (tt - f) / 60 * hourPx;
+        body.append(el("button", {
+          type: "button", class: "blk" + (hgt < 44 ? " short" : ""),
+          style: "top:" + ((f - DAY_START) / 60 * hourPx) + "px;height:" + (hgt - 1) + "px;--c:" + color + ";--tint:" + tint(color, 0.26),
+          onclick: (ev) => { ev.stopPropagation(); openEditor({ entry: e, pid: c.pid, date: c.date }); }
+        }, el("span", { class: "bt", text: hgt < 44 ? e.f : e.f + "–" + e.t }), el("span", { class: "bc", text: e.c || "Занят" })));
+      });
+      if (c.date === t) {
+        const nm = nowMinutes();
+        if (nm >= DAY_START && nm <= DAY_END) body.append(el("div", { class: "now-line", style: "top:" + ((nm - DAY_START) / 60 * hourPx) + "px" }));
+      }
+      body.addEventListener("click", (ev) => {
+        if (ev.target !== body || !editable) return;
+        const y = ev.clientY - body.getBoundingClientRect().top;
+        let from = Math.floor((DAY_START + y / hourPx * 60) / 30) * 30;
+        list.forEach((e) => { if (from > toMin(e.f) && from < toMin(e.t)) from = toMin(e.t); });
+        let to = Math.min(from + 60, DAY_END);
+        list.forEach((e) => { if (toMin(e.f) >= from && toMin(e.f) < to) to = toMin(e.f); });
+        if (from < DAY_START || from >= DAY_END || to <= from) { toast("Здесь нет свободного места"); return; }
+        openEditor({ entry: null, pid: c.pid, date: c.date, from, to });
+      });
+      colsEl.append(col);
+    });
+    board.append(el("div", { class: "board-inner" }, gut, colsEl));
+  }
+
+  function fabTarget() {
+    const m = me(), vp = viewPerson();
+    const t = todayStr();
+    const date = mode() === "week" ? (t >= view.start && t <= addDays(view.start, 6) ? t : view.start) : view.date;
+    const pid = vp === "all" || !canEdit(vp, date) ? m.id : vp;
+    return { pid, date, ok: canEdit(pid, date) };
+  }
+  function renderFab() { $("#fab").hidden = !fabTarget().ok; }
+
+  function renderHints() {
+    const box = $("#hints"); box.replaceChildren();
+    let off = false; try { off = localStorage.getItem(LS_HINT) === "1"; } catch (e) {}
+    if (openedViaLink && isIos() && !isStandalone() && !off) {
+      box.append(el("div", { class: "banner" },
+        el("b", { text: "Добавь календарь на экран «Домой»" }),
+        el("p", { text: "Поделиться → «На экран Домой». У приложения своё хранилище, отдельное от Safari: при первом запуске вставь в нём личную ссылку. Скопируй её сейчас." }),
+        el("div", { class: "row" },
+          el("button", { class: "btn primary small", type: "button", onclick: async () => toast((await copyText(personalLink())) ? "Ссылка скопирована" : "Не удалось скопировать") }, "Скопировать ссылку"),
+          el("button", { class: "btn small", type: "button", onclick: () => { try { localStorage.setItem(LS_HINT, "1"); } catch (e) {} renderHints(); } }, "Скрыть"))));
+    }
+  }
+
+  /* ---------- экран подключения ---------- */
+  function showConnect(message) {
+    $("#top").hidden = true; $("#boardWrap").hidden = true; $("#fab").hidden = true; $("#hints").replaceChildren();
+    const box = $("#connect"); box.hidden = false; box.replaceChildren();
+    const input = el("input", { type: "text", placeholder: "Вставь личную ссылку", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
+    const err = el("div", { class: "err" });
+    const apply = (text) => {
+      const c = parseLink(text);
+      if (!c) { err.textContent = "Это не похоже на личную ссылку. Нужна ссылка целиком, с «#u=…»."; return; }
+      saveCfg(c); data = null; lastSig = ""; box.hidden = true; start();
+    };
+    box.append(
+      el("h1", { text: "Календарь занятости" }),
+      el("div", { class: "banner" },
+        el("b", { text: message || "Вставь личную ссылку" }),
+        el("p", { text: "Её даёт владелец календаря. Если открыл сайт в приложении с экрана «Домой», вставь ссылку сюда: хранилище приложения отдельное от Safari." }),
+        input, err,
+        el("div", { class: "row" },
+          el("button", { class: "btn primary", type: "button", onclick: () => apply(input.value) }, "Подключить"),
+          el("button", { class: "btn", type: "button", onclick: async () => {
+            try { const tx = await navigator.clipboard.readText(); input.value = tx; apply(tx); } catch (e) { err.textContent = "Вставь ссылку вручную в поле выше."; }
+          } }, "Вставить из буфера"))));
+  }
+  function showForbidden() {
+    stopPolling();
+    showConnect("Доступ отключён или ссылка устарела. Попроси у владельца новую ссылку и вставь её.");
+  }
+
+  /* ---------- навигация ---------- */
+  function setDate(d) {
+    if (d < minDate()) return;
+    view.date = d;
+    if (d < view.start) view.start = d;
+    if (d > addDays(view.start, 6)) view.start = addDays(d, -6);
+    renderAll(); syncNow();
+  }
+  function step(dir) {
+    if (mode() === "week") {
+      const ns = addDays(view.start, dir * 7);
+      if (addDays(ns, 6) < minDate()) return;
+      view.start = ns;
+      if (view.date < ns || view.date > addDays(ns, 6)) view.date = ns;
+      renderAll(); syncNow();
+    } else setDate(addDays(view.date, dir));
+  }
+  $("#prevBtn").addEventListener("click", () => step(-1));
+  $("#nextBtn").addEventListener("click", () => step(1));
+  $("#todayBtn").addEventListener("click", () => { const t = todayStr(); view.date = t; view.start = addDays(t, -1); renderAll(); syncNow(); });
+  $("#personSel").addEventListener("change", (ev) => {
+    view.person = ev.target.value === me().id ? "self" : ev.target.value;
+    try { localStorage.setItem(LS_PERSON, view.person); } catch (e) {}
+    if (view.date < minDate()) { view.date = todayStr(); view.start = addDays(todayStr(), -1); }
+    renderAll(); syncNow();
+  });
+  $("#fab").addEventListener("click", () => {
+    const { pid, date } = fabTarget();
+    const list = data.entries.filter((e) => e.p === pid && e.d === date).sort((a, b) => toMin(a.f) - toMin(b.f));
+    let from = DAY_START;
+    if (date === todayStr()) from = Math.min(Math.max(DAY_START, Math.ceil(nowMinutes() / 30) * 30), DAY_END - 30);
+    let moved = true;
+    while (moved) { moved = false; list.forEach((e) => { if (from >= toMin(e.f) && from < toMin(e.t)) { from = toMin(e.t); moved = true; } }); }
+    if (from >= DAY_END) from = DAY_START;
+    let to = Math.min(from + 60, DAY_END);
+    list.forEach((e) => { if (toMin(e.f) >= from && toMin(e.f) < to) to = toMin(e.f); });
+    if (to <= from) to = Math.min(from + 5, DAY_END);
+    openEditor({ entry: null, pid, date, from, to });
+  });
+  $("#menuBtn").addEventListener("click", () => { if (data) openMenu(); else toast("Загрузка…"); });
+
+  (function () {
+    let x0 = 0, y0 = 0, t0 = 0, active = false;
+    const wrap = $("#boardWrap");
+    wrap.addEventListener("touchstart", (e) => { if (e.touches.length !== 1) return; active = true; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; t0 = Date.now(); }, { passive: true });
+    wrap.addEventListener("touchend", (e) => {
+      if (!active) return; active = false;
+      const b = $("#board");
+      if (b.scrollWidth > b.clientWidth + 2) return;
+      const t = e.changedTouches[0], dx = t.clientX - x0, dy = t.clientY - y0;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.6 && Date.now() - t0 < 700) step(dx < 0 ? 1 : -1);
+    }, { passive: true });
+  })();
+
+  /* ---------- модальные окна ---------- */
+  let modalStack = [];
+  let modalRefresh = null;
+  function modalClose(all) {
+    if (all) modalStack = []; else modalStack.pop();
+    drawModal();
+  }
+  function modalOpen(title, build) { modalStack.push({ title, build }); drawModal(); }
+  function drawModal() {
+    const root = $("#modalRoot"); root.replaceChildren();
+    modalRefresh = null;
+    if (!modalStack.length) return;
+    const top = modalStack[modalStack.length - 1];
+    const head = el("div", { class: "sheet-head" });
+    if (modalStack.length > 1) head.append(el("button", { class: "x", type: "button", "aria-label": "Назад", onclick: () => modalClose(false) }, "‹"));
+    head.append(el("h2", { text: top.title }), el("button", { class: "x", type: "button", "aria-label": "Закрыть", onclick: () => modalClose(true) }, "✕"));
+    const body = el("div", {});
+    const sheet = el("div", { class: "sheet", role: "dialog", "aria-modal": "true" }, head, body);
+    root.append(el("div", { class: "modal-root" }, el("div", { class: "backdrop", onclick: () => modalClose(true) }), sheet));
+    top.build(body, { close: () => modalClose(false), closeAll: () => modalClose(true), setRefresh: (fn) => { modalRefresh = fn; } });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && modalStack.length) { e.preventDefault(); modalClose(false); }
+  });
+
+  /* ---------- редактор записи ---------- */
+  function timeSelect(init, min, max, onChange) {
+    const hs = el("select", { "aria-label": "Часы" }), ms = el("select", { "aria-label": "Минуты" });
+    for (let h = Math.floor(min / 60); h <= Math.floor(max / 60); h++) hs.append(el("option", { value: h, text: pad(h) }));
+    function fillMinutes(h) {
+      const keep = ms.value;
+      ms.replaceChildren();
+      for (let m = 0; m < 60; m += 5) {
+        const v = h * 60 + m;
+        if (v < min || v > max) continue;
+        ms.append(el("option", { value: m, text: pad(m) }));
+      }
+      if (keep && Array.from(ms.options).some((o) => o.value === keep)) ms.value = keep;
+    }
+    const api = {
+      el: el("div", { class: "tsel" }, hs, el("em", { text: ":" }), ms),
+      get: () => Number(hs.value) * 60 + Number(ms.value),
+      set: (v) => { v = Math.max(min, Math.min(max, v)); hs.value = Math.floor(v / 60); fillMinutes(Math.floor(v / 60)); ms.value = v % 60; },
+      disable: (d) => { hs.disabled = d; ms.disabled = d; }
+    };
+    hs.addEventListener("change", () => { fillMinutes(Number(hs.value)); onChange(); });
+    ms.addEventListener("change", onChange);
+    api.set(init);
+    return api;
+  }
+
+  function openEditor(o) {
+    const entry = o.entry, date = o.date;
+    modalOpen(entry ? "Запись" : "Новая запись", (body, ctl) => {
+      const m = me();
+      let pid = o.pid;
+      const ro = !canEdit(pid, date);
+      const person = personById(pid);
+      const live = data.people.filter((p) => !p.deleted);
+      const whoSel = (!entry && m.perms.editAll && live.length > 1)
+        ? el("select", { "aria-label": "Сотрудник" }, live.map((p) => el("option", { value: p.id, text: p.name })))
+        : null;
+      if (whoSel) { whoSel.value = pid; whoSel.addEventListener("change", () => { pid = whoSel.value; }); }
+      body.append(el("p", { class: "sheet-sub", text: (person ? person.name + " · " : "") + DOW[dow(date)] + ", " + dayNum(date) + " " + monLong(date) + (ro ? " · только просмотр" : "") }));
+      if (whoSel) body.append(el("div", { class: "field" }, el("label", { text: "Сотрудник" }), whoSel));
+
+      const fromV = entry ? toMin(entry.f) : o.from, toV = entry ? toMin(entry.t) : o.to;
+      const dur = el("span", { class: "hint", text: durText(toV - fromV) });
+      let toSel;
+      const fromSel = timeSelect(fromV, DAY_START, DAY_END - 5, () => {
+        if (toSel.get() <= fromSel.get()) toSel.set(Math.min(fromSel.get() + 60, DAY_END));
+        dur.textContent = durText(toSel.get() - fromSel.get());
+      });
+      toSel = timeSelect(toV, DAY_START + 5, DAY_END, () => { dur.textContent = durText(Math.max(0, toSel.get() - fromSel.get())); });
+      body.append(el("div", { class: "time-row" },
+        el("div", { class: "field" }, el("label", { text: "С" }), fromSel.el),
+        el("div", { class: "field" }, el("label", { text: "По" }), toSel.el)));
+      const quick = (t, d) => el("button", { class: "qbtn", type: "button", onclick: () => { toSel.set(Math.min(fromSel.get() + d, DAY_END)); dur.textContent = durText(toSel.get() - fromSel.get()); } }, t);
+      if (ro) { fromSel.disable(true); toSel.disable(true); body.append(el("div", { class: "chips" }, dur)); }
+      else body.append(el("div", { class: "chips" }, quick("30 мин", 30), quick("1 час", 60), quick("2 часа", 120),
+        el("button", { class: "qbtn", type: "button", onclick: () => { fromSel.set(DAY_START); toSel.set(DAY_END); dur.textContent = durText(DAY_END - DAY_START); } }, "Весь день"), dur));
+      const text = el("input", { type: "text", maxlength: "120", placeholder: "Чем занят и где", value: entry ? entry.c : "", disabled: ro, autocomplete: "off" });
+      body.append(el("div", { class: "field" }, el("label", { text: "Комментарий" }), text));
+      const err = el("div", { class: "err" });
+      body.append(err);
+      const acts = el("div", { class: "actions" });
+      if (ro) acts.append(el("button", { class: "btn grow", type: "button", onclick: ctl.close }, "Закрыть"));
+      else {
+        let busy = false;
+        const saveBtn = el("button", { class: "btn primary grow", type: "button" }, "Сохранить");
+        saveBtn.addEventListener("click", async () => {
+          if (busy) return;
+          const f = fromSel.get(), t = toSel.get();
+          if (t <= f) { err.textContent = errText("bad_time"); return; }
+          busy = true; saveBtn.disabled = true; err.textContent = "";
+          const res = await post({ action: "save", entry: { id: entry ? entry.id : undefined, person: pid, date, from: fmtMin(f), to: fmtMin(t), text: text.value } });
+          busy = false; saveBtn.disabled = false;
+          if (!res.ok) { err.textContent = errText(res.error) + (res.with ? ": " + res.with : ""); if (res.error === "forbidden") showForbidden(); return; }
+          ctl.closeAll(); syncNow();
+        });
+        if (entry) {
+          const del = el("button", { class: "btn danger", type: "button" }, "Удалить");
+          del.addEventListener("click", async () => {
+            if (busy) return;
+            busy = true; del.disabled = true;
+            const res = await post({ action: "remove", id: entry.id });
+            busy = false; del.disabled = false;
+            if (!res.ok) { err.textContent = errText(res.error); return; }
+            ctl.closeAll(); syncNow();
+          });
+          acts.append(del);
+        }
+        acts.append(saveBtn);
+        text.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); saveBtn.click(); } });
+      }
+      body.append(acts);
+    });
+  }
+
+  /* ---------- меню ---------- */
+  const ROLE_TEXT = { owner: "владелец", admin: "админ", manager: "менеджер" };
+  function menuItem(list, label, sub, fn) {
+    list.append(el("button", { class: "li", type: "button", onclick: fn },
+      el("div", { class: "main" }, el("b", { text: label }), sub ? el("span", { text: sub }) : null), el("span", { class: "arrow", text: "›" })));
+  }
+  function openMenu() {
+    modalOpen("Меню", (body, ctl) => {
+      const m = me();
+      body.append(el("p", { class: "sheet-sub", text: m.name + " · " + ROLE_TEXT[m.role] }));
+      const list = el("div", { class: "list" });
+      menuItem(list, "Скопировать личную ссылку", "Для входа с другого устройства", async () => toast((await copyText(personalLink())) ? "Ссылка скопирована" : "Не удалось скопировать"));
+      if (m.perms.owner || m.perms.addMgr) menuItem(list, "Люди", m.perms.owner ? "Добавить, права, ссылки, удаление" : "Добавить менеджера", openPeople);
+      if (m.perms.archive) menuItem(list, "Журнал изменений", "Кто, что и когда менял", openJournal);
+      if (m.perms.owner) menuItem(list, "Сводка в Telegram", "Время и получатели", openTelegram);
+      menuItem(list, "Обновить", null, () => { ctl.closeAll(); syncNow(); });
+      menuItem(list, "Выйти на этом устройстве", "Ссылку придётся вставить заново", () => {
+        if (!confirm("Выйти на этом устройстве? Данные в таблице останутся.")) return;
+        localStorage.removeItem(LS_CFG); localStorage.removeItem(LS_CACHE);
+        cfg = null; data = null; lastSig = ""; ctl.closeAll(); stopPolling(); showConnect();
+      });
+      body.append(list);
+    });
+  }
+
+  function shareLinkScreen(name, key, title) {
+    modalOpen(title || "Ссылка для входа", (body) => {
+      const link = linkFor(key);
+      body.append(el("p", { class: "note", text: "Личная ссылка для «" + name + "». Отправь её только этому человеку. На iPhone: открыть в Safari, «На экран Домой», затем в приложении вставить эту же ссылку." }));
+      const ta = el("textarea", { class: "linkbox", readonly: "readonly" }); ta.value = link;
+      ta.addEventListener("focus", () => ta.select());
+      const row = el("div", { class: "actions", style: "margin-top:12px" },
+        el("button", { class: "btn primary grow", type: "button", onclick: async () => toast((await copyText(link)) ? "Ссылка скопирована" : "Выдели и скопируй вручную") }, "Скопировать"));
+      if (navigator.share) row.append(el("button", { class: "btn", type: "button", onclick: () => navigator.share({ title: "Календарь занятости", text: "Твоя ссылка в календарь занятости:", url: link }).catch(() => {}) }, "Поделиться"));
+      body.append(ta, row);
+    });
+  }
+
+  function tgText(p) {
+    if (!p.tg) return "Telegram не указан";
+    return "@" + p.tg + (p.tgStatus === "ok" ? " · бот подключён" : " · ещё не нажал «Старт»");
+  }
+
+  function openPeople() {
+    modalOpen("Люди", (body, ctl) => {
+      const m = me();
+      const render = () => {
+        body.replaceChildren();
+        body.append(el("button", { class: "btn primary", style: "width:100%;margin-bottom:12px", type: "button", onclick: openAddPerson }, m.perms.owner ? "＋ Добавить человека" : "＋ Добавить менеджера"));
+        const list = el("div", { class: "list" });
+        data.manage.forEach((p) => {
+          const sub = ROLE_TEXT[p.role] + (m.perms.owner && p.role !== "manager" ? " · " + tgText(p) : "");
+          list.append(el("button", { class: "li", type: "button", onclick: () => (m.perms.owner ? openPerson(p.id) : openManagerLink(p)) },
+            el("i", { class: "dotc", style: "background:" + colorOf(p.ci) }),
+            el("div", { class: "main" }, el("b", { text: p.name + (p.id === m.id ? " (я)" : "") }), el("span", { text: sub })),
+            el("span", { class: "arrow", text: "›" })));
+        });
+        if (!data.manage.length) list.append(el("div", { class: "li" }, el("div", { class: "main" }, el("span", { text: "Пока никого" }))));
+        body.append(list);
+      };
+      render(); ctl.setRefresh(render);
+    });
+  }
+
+  async function openManagerLink(p) {
+    const res = await post({ action: "getLink", id: p.id });
+    if (!res.ok) { toast(errText(res.error)); return; }
+    shareLinkScreen(p.name, res.key, "Ссылка: " + p.name);
+  }
+
+  function openAddPerson() {
+    modalOpen("Новый человек", (body) => {
+      const m = me();
+      const name = el("input", { type: "text", maxlength: "40", placeholder: "Имя, как будет видно в календаре", autocomplete: "off" });
+      const role = el("select", {}, el("option", { value: "manager", text: "Менеджер: видит и меняет только себя" }), el("option", { value: "admin", text: "Админ: права задаются галочками" }));
+      const tg = el("input", { type: "text", placeholder: "@username (для сводки, можно позже)", autocomplete: "off", autocapitalize: "off" });
+      const err = el("div", { class: "err" });
+      body.append(el("div", { class: "field" }, el("label", { text: "Имя" }), name));
+      if (m.perms.owner) body.append(el("div", { class: "field" }, el("label", { text: "Роль" }), role), el("div", { class: "field" }, el("label", { text: "Telegram" }), tg));
+      body.append(err);
+      const btn = el("button", { class: "btn primary", style: "width:100%", type: "button" }, "Создать и получить ссылку");
+      btn.addEventListener("click", async () => {
+        btn.disabled = true; err.textContent = "";
+        const res = await post({ action: "addPerson", name: name.value, role: m.perms.owner ? role.value : "manager", telegram: tg.value });
+        btn.disabled = false;
+        if (!res.ok) { err.textContent = errText(res.error); return; }
+        syncNow();
+        modalStack.pop();
+        shareLinkScreen(name.value.trim(), res.key, "Готово: ссылка");
+      });
+      body.append(btn);
+    });
+  }
+
+  function openPerson(id) {
+    modalOpen("Человек", (body, ctl) => {
+      const p0 = data.manage.find((p) => p.id === id);
+      if (!p0) { ctl.close(); return; }
+      const m = me();
+      const name = el("input", { type: "text", maxlength: "40", value: p0.name, autocomplete: "off" });
+      const role = el("select", {}, el("option", { value: "manager", text: "Менеджер" }), el("option", { value: "admin", text: "Админ" }));
+      role.value = p0.role;
+      const perms = { seeAll: el("input", { type: "checkbox" }), editAll: el("input", { type: "checkbox" }), archive: el("input", { type: "checkbox" }), addMgr: el("input", { type: "checkbox" }) };
+      Object.keys(perms).forEach((k) => { perms[k].checked = !!p0[k]; });
+      perms.editAll.addEventListener("change", () => { if (perms.editAll.checked) perms.seeAll.checked = true; });
+      perms.seeAll.addEventListener("change", () => { if (!perms.seeAll.checked) perms.editAll.checked = false; });
+      const chk = (inp, label) => el("label", { class: "check" }, inp, label);
+      const permBox = el("div", { class: "field" }, el("label", { text: "Права" }),
+        chk(perms.seeAll, "Видит всех"), chk(perms.editAll, "Редактирует всех (и прошлые дни)"),
+        chk(perms.archive, "Видит архив и журнал изменений"), chk(perms.addMgr, "Может добавлять менеджеров"));
+      const tg = el("input", { type: "text", placeholder: "@username", value: p0.tg ? "@" + p0.tg : "", autocomplete: "off", autocapitalize: "off" });
+      const summary = el("input", { type: "checkbox" }); summary.checked = !!p0.summary;
+      const tgBox = el("div", { class: "field" }, el("label", { text: "Telegram для сводки" }), tg,
+        el("div", { class: "note", style: "margin:2px 0 0" }, tgText(p0)), chk(summary, "Присылать ежедневную сводку"));
+      const syncVis = () => {
+        const isOwner = p0.role === "owner";
+        permBox.hidden = isOwner || role.value !== "admin";
+        tgBox.hidden = !(isOwner || role.value === "admin");
+      };
+      role.addEventListener("change", syncVis);
+      body.append(el("div", { class: "field" }, el("label", { text: "Имя" }), name));
+      if (p0.role !== "owner") body.append(el("div", { class: "field" }, el("label", { text: "Роль" }), role));
+      const err = el("div", { class: "err" });
+      body.append(permBox, tgBox, err);
+      syncVis();
+      const save = el("button", { class: "btn primary", style: "width:100%;margin-bottom:10px", type: "button" }, "Сохранить");
+      save.addEventListener("click", async () => {
+        save.disabled = true; err.textContent = "";
+        const payload = { action: "updatePerson", id, name: name.value };
+        if (p0.role !== "owner") {
+          payload.role = role.value;
+          payload.perms = { seeAll: perms.seeAll.checked, editAll: perms.editAll.checked, archive: perms.archive.checked, addMgr: perms.addMgr.checked };
+        }
+        if (!tgBox.hidden) { payload.telegram = tg.value; payload.summary = summary.checked; }
+        const res = await post(payload);
+        save.disabled = false;
+        if (!res.ok) { err.textContent = errText(res.error); return; }
+        await syncNow(); toast("Сохранено"); ctl.close();
+      });
+      body.append(save, el("div", { class: "actions" },
+        el("button", { class: "btn grow", type: "button", onclick: async () => {
+          const res = await post({ action: "getLink", id });
+          if (!res.ok) { toast(errText(res.error)); return; }
+          shareLinkScreen(p0.name, res.key, "Ссылка: " + p0.name);
+        } }, "Ссылка"),
+        el("button", { class: "btn grow", type: "button", onclick: async () => {
+          if (!confirm("Перевыпустить ссылку для «" + p0.name + "»? Старая перестанет работать сразу.")) return;
+          const res = await post({ action: "reissue", id });
+          if (!res.ok) { toast(errText(res.error)); return; }
+          if (id === m.id) saveCfg({ url: cfg.url, key: res.key });
+          shareLinkScreen(p0.name, res.key, "Новая ссылка");
+        } }, "Перевыпустить")));
+      if (p0.role !== "owner") {
+        body.append(el("button", { class: "btn danger", style: "width:100%;margin-top:10px", type: "button", onclick: async () => {
+          if (!confirm("Удалить «" + p0.name + "»? Доступ отключится сразу, записи останутся в архиве.")) return;
+          const res = await post({ action: "removePerson", id });
+          if (!res.ok) { toast(errText(res.error)); return; }
+          if (view.person === id) view.person = "self";
+          await syncNow(); toast("Удалён"); ctl.close();
+        } }, "Удалить человека"));
+      }
+    });
+  }
+
+  function openJournal() {
+    modalOpen("Журнал изменений", (body) => {
+      body.append(el("p", { class: "note", text: "Загрузка…" }));
+      post({ action: "journal", limit: 200 }).then((res) => {
+        body.replaceChildren();
+        if (!res.ok) { body.append(el("p", { class: "err", text: errText(res.error) })); return; }
+        if (!res.rows.length) { body.append(el("p", { class: "note", text: "Пока пусто." })); return; }
+        const list = el("div", { class: "list" });
+        res.rows.forEach((r) => {
+          const when = r.t.slice(8, 10) + "." + r.t.slice(5, 7) + " " + r.t.slice(11, 16);
+          const row = el("div", { class: "log-row" }, el("div", { class: "lt", text: when }),
+            el("div", { class: "lw", text: r.who + " · " + r.act + (r.whom ? " · " + r.whom : "") }));
+          if (r.was || r.now) {
+            const v = el("div", { class: "lv" });
+            if (r.d) v.append(r.d.slice(8, 10) + "." + r.d.slice(5, 7) + ": ");
+            if (r.was) v.append(el("s", { text: r.was.replace(/^\d{4}-\d{2}-\d{2} /, "") }));
+            if (r.was && r.now) v.append(" → ");
+            if (r.now) v.append(r.now.replace(/^\d{4}-\d{2}-\d{2} /, ""));
+            row.append(v);
+          }
+          list.append(row);
+        });
+        body.append(list);
+      });
+    });
+  }
+
+  function openTelegram() {
+    modalOpen("Сводка в Telegram", (body, ctl) => {
+      const render = () => {
+        body.replaceChildren();
+        const s = data.settings || { time: "09:00", botName: "", botReady: false };
+        const tm = toMin(s.time);
+        const hs = el("select", { "aria-label": "Часы" }), ms = el("select", { "aria-label": "Минуты" });
+        for (let h = 0; h < 24; h++) hs.append(el("option", { value: h, text: pad(h) }));
+        for (let i = 0; i < 60; i += 5) ms.append(el("option", { value: i, text: pad(i) }));
+        hs.value = Math.floor(tm / 60); ms.value = tm % 60;
+        const err = el("div", { class: "err" });
+        body.append(el("p", { class: "note", text: "Каждый день в выбранное время бот присылает отмеченным админам занятость каждого менеджера на сегодня. Время московское, срабатывает с точностью до 15 минут." }));
+        body.append(el("div", { class: "field" }, el("label", { text: "Время отправки" }), el("div", { class: "tsel", style: "max-width:200px" }, hs, el("em", { text: ":" }), ms)));
+        const sv = el("button", { class: "btn small", type: "button", style: "align-self:flex-start;margin-bottom:12px" }, "Сохранить время");
+        sv.addEventListener("click", async () => {
+          sv.disabled = true;
+          const res = await post({ action: "saveSettings", time: pad(Number(hs.value)) + ":" + pad(Number(ms.value)) });
+          sv.disabled = false;
+          if (!res.ok) { err.textContent = errText(res.error); return; }
+          await syncNow(); toast("Время сохранено");
+        });
+        body.append(sv, err, el("div", { class: "lbl", style: "margin-bottom:6px", text: "Получатели" }));
+        const list = el("div", { class: "list" });
+        const rcp = data.manage.filter((p) => p.role !== "manager");
+        rcp.forEach((p) => list.append(el("div", { class: "li" }, el("div", { class: "main" }, el("b", { text: p.name }),
+          el("span", { class: p.tg ? (p.tgStatus === "ok" ? "st-ok" : "st-wait") : "", text: tgText(p) + (p.summary ? "" : " · сводка выключена") })))));
+        if (!rcp.length) list.append(el("div", { class: "li" }, el("div", { class: "main" }, el("span", { text: "Нет админов" }))));
+        body.append(list);
+        body.append(el("p", { class: "note" }, "Чтобы получать сводку: в карточке человека («Люди») впиши его Telegram-@username и включи «Присылать сводку». Затем он один раз открывает ",
+          el("b", { text: "t.me/" + s.botName }), " и жмёт «Старт»."));
+        if (!s.botReady) body.append(el("p", { class: "err", text: "Токен бота ещё не указан: в таблице меню «Календарь» → «Указать токен бота»." }));
+        body.append(el("div", { class: "actions" },
+          el("button", { class: "btn grow", type: "button", onclick: async (ev) => {
+            ev.target.disabled = true;
+            const res = await post({ action: "tgRefresh" }); ev.target.disabled = false;
+            if (!res.ok) { toast(errText(res.error)); return; }
+            await syncNow(); toast("Подключения обновлены");
+          } }, "Проверить подключения"),
+          el("button", { class: "btn grow", type: "button", onclick: async (ev) => {
+            ev.target.disabled = true;
+            const res = await post({ action: "sendSummaryNow" }); ev.target.disabled = false;
+            if (!res.ok) { toast(errText(res.error)); return; }
+            toast("Отправлено: " + res.sent + (res.noChat ? ", без «Старт»: " + res.noChat : "") + (res.failed ? ", ошибок: " + res.failed : ""));
+          } }, "Отправить сейчас")));
+      };
+      render(); ctl.setRefresh(render);
+    });
+  }
+
+  /* ---------- запуск ---------- */
+  let pollTimer = 0;
+  function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(() => { if (document.visibilityState === "visible") syncNow(); }, SYNC_MS);
+  }
+  function stopPolling() { clearInterval(pollTimer); pollTimer = 0; }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && cfg) syncNow(); });
+  window.addEventListener("online", () => { if (cfg) syncNow(); });
+  window.addEventListener("focus", () => { if (cfg) syncNow(); });
+  window.addEventListener("resize", () => { if (data) { lastSig = ""; renderAll(); } });
+  setInterval(() => { if (data && document.visibilityState === "visible") renderBoard(); }, 60000);
+
+  function start() {
+    if (!cfg) { showConnect(); return; }
+    if (!data) {
+      try {
+        const c = JSON.parse(localStorage.getItem(LS_CACHE));
+        if (c && c.me && c.people) { data = c; fetchedAt = Date.now(); initView(); renderAll(); }
+      } catch (e) {}
+    }
+    syncNow(); startPolling();
+  }
+
+  function init() {
+    loadCfg();
+    const fromHash = parseLink(location.hash || "");
+    if (fromHash) {
+      if (!cfg || cfg.key !== fromHash.key || cfg.url !== fromHash.url) {
+        try { localStorage.removeItem(LS_CACHE); } catch (e) {}
+        saveCfg(fromHash);
+      }
+      openedViaLink = true;
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+    }
+    start();
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js").then((reg) => {
+        reg.addEventListener("updatefound", () => {
+          const w = reg.installing; if (!w) return;
+          w.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) toast("Вышло обновление: перезапусти приложение"); });
+        });
+      }).catch(() => {});
+    }
+  }
+  init();
+})();

@@ -1,0 +1,83 @@
+// Локальный сервер: отдаёт сайт и имитирует Apps Script (настоящий Code.gs в песочнице).
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { createEnv } = require("./gas-mock.cjs");
+
+const port = Number(process.env.PORT || 8790);
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const env = createEnv({ now: "2026-12-02T09:40:00Z" }); // 12:40 по Москве
+env.execUrl = "http://localhost:" + port + "/exec";
+const { ownerKey } = env.setup();
+
+const mk = (name, role, perms) => {
+  const r = env.call({ action: "addPerson", key: ownerKey, name, role });
+  if (perms) env.call({ action: "updatePerson", key: ownerKey, id: r.id, perms });
+  return { id: r.id, key: env.keyOf(r.id) };
+};
+const alex = mk("Алексей", "admin", { seeAll: true, archive: true });
+const viewer = mk("Дмитрий", "admin", { seeAll: true });
+const ivan = mk("Иван Петров", "manager");
+const maria = mk("Мария", "manager");
+const sergey = mk("Сергей", "manager");
+const olga = mk("Ольга", "manager");
+const T = "2026-12-02";
+const d = (n) => { const x = new Date(Date.UTC(2026, 11, 2 + n)); return x.toISOString().slice(0, 10); };
+const add = (k, person, date, from, to, text) => {
+  const r = env.call({ action: "save", key: ownerKey, entry: { person, date, from, to, text } });
+  if (!r.ok) console.error("seed", r);
+};
+add(0, ivan.id, d(-1), "10:00", "12:00", "Замер, Ленина 5");
+add(0, ivan.id, d(-1), "14:00", "17:30", "Офис, смета");
+add(0, ivan.id, T, "09:00", "11:30", "Замер, Рязанский 80к3");
+add(0, ivan.id, T, "13:30", "14:30", "Встреча с клиентом, офис");
+add(0, ivan.id, T, "16:00", "20:00", "Выезд на объект, Южнопортовая 26");
+add(0, ivan.id, d(1), "10:00", "12:00", "Встреча, КП");
+add(0, ivan.id, d(2), "09:00", "20:00", "Больничный");
+add(0, ivan.id, d(4), "15:00", "16:00", "Склад");
+add(0, maria.id, d(-1), "09:00", "13:00", "Объект");
+add(0, maria.id, T, "10:00", "12:00", "Замер, Ленина 5");
+add(0, maria.id, T, "12:30", "13:00", "Звонки");
+add(0, maria.id, T, "15:00", "18:00", "Показ кухни, салон");
+add(0, maria.id, d(3), "11:00", "13:00", "Замер");
+add(0, sergey.id, T, "09:00", "20:00", "Отпуск");
+add(0, sergey.id, d(1), "09:00", "20:00", "Отпуск");
+add(0, olga.id, T, "11:00", "11:30", "Планёрка");
+add(0, olga.id, T, "14:00", "16:00", "Согласование проекта");
+add(0, alex.id, T, "10:00", "11:00", "Планёрка");
+add(0, alex.id, d(2), "10:00", "18:00", "Объект, Рязанский 80к3");
+const owner = env.ctx.loadPeople_().find((p) => p.role === "owner");
+add(0, owner.id, d(-1), "11:00", "12:30", "Совещание по сметам");
+add(0, owner.id, T, "09:30", "10:30", "Планёрка, офис");
+add(0, owner.id, T, "14:00", "16:30", "Смета Южнопортовая 26");
+add(0, owner.id, d(1), "10:00", "13:00", "Выезд на объект, Рязанский 80к3");
+add(0, owner.id, d(3), "12:00", "14:00", "Встреча с клиентом");
+add(0, owner.id, d(3), "16:00", "18:00", "КП по кухне");
+// записи прошлых недель для архива
+add(0, ivan.id, d(-10), "10:00", "12:00", "Замер, старый");
+env.call({ action: "updatePerson", key: ownerKey, id: alex.id, telegram: "@alex_tg", summary: true });
+env.call({ action: "updatePerson", key: ownerKey, id: viewer.id, telegram: "dmitry_tg", summary: true });
+env.tg.updates.push({ update_id: 900, message: { chat: { id: 77, type: "private" }, from: { username: "alex_tg" }, text: "/start" } });
+env.call({ action: "tgRefresh", key: ownerKey });
+const keys = { owner: ownerKey, alex: alex.key, viewer: viewer.key, ivan: ivan.key, maria: maria.key, sergey: sergey.key, olga: olga.key };
+fs.mkdirSync("/tmp/tc-test", { recursive: true });
+fs.writeFileSync("/tmp/tc-test/keys.json", JSON.stringify(keys));
+
+const mime = { ".html": "text/html;charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".webmanifest": "application/manifest+json" };
+http.createServer(async (req, res) => {
+  if (req.url === "/exec") {
+    const chunks = []; for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString("utf8");
+    const out = env.ctx.doPost({ postData: { contents: body } });
+    res.writeHead(200, { "Content-Type": "text/plain;charset=utf-8", "Access-Control-Allow-Origin": "*" });
+    return res.end(out.getContent());
+  }
+  let p = req.url.split("?")[0].split("#")[0];
+  if (p === "/") p = "/index.html";
+  const f = path.join(root, p);
+  if (!f.startsWith(root) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); return res.end("no"); }
+  res.writeHead(200, { "Content-Type": mime[path.extname(f)] || "application/octet-stream", "Cache-Control": "no-store" });
+  fs.createReadStream(f).pipe(res);
+}).listen(port, () => console.log("mock on " + port));
