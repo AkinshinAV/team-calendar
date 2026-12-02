@@ -247,13 +247,34 @@ t("сводка: только отмеченным админам с chat_id; п
   const chats = env.tg.sent.map((m) => m.chat_id).sort();
   assert.deepEqual(chats, ["111", "222"]);
   const text = env.tg.sent[0].text;
-  assert.match(text, /Занятость на сегодня — ср, 2 декабря/);
-  assert.match(text, /Иван — сейчас занят до 11:00/);
-  assert.match(text, /09:00–11:00 замер/);
+  assert.match(text, /Завтра, чт 03\.12/);
+  assert.ok(!/сегодня/.test(text));
+  assert.ok(!/сейчас занят/.test(text), "«сейчас» относится к сегодня, в сводке на завтра его нет");
+  assert.ok(!/09:00–11:00 замер/.test(text), "сегодняшние записи не попадают");
+  assert.match(text, /Иван/);
+  assert.match(text, /10:00–12:30 офис/);
   assert.match(text, /Новый менеджер — свободен весь день/);
   assert.ok(!/Пётр/.test(text), "удалённых нет в сводке");
   assert.ok(!/Админ Все/.test(text), "админов нет в сводке");
   env.setNow("2026-12-02T09:00:00Z");
+});
+t("сводка: выходной и «свободен» на завтра; кнопка «Отправить сейчас» и триггер — тот же текст", () => {
+  const off = add(ownerKey, "Коля", "manager");
+  const fr = add(ownerKey, "Маша", "manager");
+  assert.equal(save(ownerKey, off.id, TOM, "09:00", "20:00", "выходной").ok, true);
+  assert.equal(save(ownerKey, fr.id, TOM, "09:00", "20:00", "свободен").ok, true);
+  env.tg.sent.length = 0;
+  const r = env.call({ action: "sendSummaryNow", key: ownerKey });
+  assert.ok(r.sent >= 1);
+  const text = env.tg.sent[0].text;
+  assert.match(text, /Завтра, чт 03\.12/);
+  assert.match(text, /Коля — выходной/);
+  assert.match(text, /Маша — свободен весь день/);
+  assert.ok(!/09:00–20:00 выходной/.test(text));
+  env.tg.sent.length = 0;
+  env.ctx.sendDailySummary();
+  assert.match(env.tg.sent[0].text, /Завтра, чт 03\.12/);
+  assert.match(env.tg.sent[0].text, /Коля — выходной/);
 });
 t("триггер сводки: время по Москве пересчитывается в пояс скрипта", () => {
   assert.equal(env.call({ action: "saveSettings", key: ownerKey, time: "18:30" }).ok, true);
@@ -428,17 +449,26 @@ console.log("Секции: Кухни и Ремонт");
     e2.tg.updates.push({ update_id: 900, message: { chat: { id: 1, type: "private" }, from: { username: "owner_art" }, text: "/start" } });
     e2.tg.updates.push({ update_id: 901, message: { chat: { id: 2, type: "private" }, from: { username: "repair_admin" }, text: "/start" } });
     e2.tg.updates.push({ update_id: 902, message: { chat: { id: 3, type: "private" }, from: { username: "kitchen_admin" }, text: "/start" } });
+    assert.equal(sv(o2.ownerKey, "k", kk.id, TOM, "13:00", "14:00", "кухонное завтра").ok, true);
+    assert.equal(sv(o2.ownerKey, "r", rr.id, TOM, "13:00", "14:00", "замер ремонт").ok, true);
+    assert.equal(sv(o2.ownerKey, "r", rr2.id, TOM, "09:00", "20:00", "выходной").ok, true);
     e2.tg.sent.length = 0;
     e2.setNow("2026-12-02T07:30:00Z");
     const r = call({ action: "sendSummaryNow", key: o2.ownerKey });
     assert.equal(r.sent, 3);
     const text = (chat) => e2.tg.sent.filter((m) => m.chat_id === chat).map((m) => m.text).join("\n");
     const own = text("1"), rep = text("2"), kit = text("3");
+    const ownSum = own.split("Завтра,")[1] || "";
+    assert.match(own, /Завтра, чт 03\.12/);
     assert.match(own, /КУХНИ[\s\S]*Кухня Иван[\s\S]*РЕМОНТ[\s\S]*Ремонт Олег/);
-    assert.match(own, /09:00–10:00 замер ремонт/);
+    assert.match(own, /13:00–14:00 замер ремонт/);
+    assert.match(own, /13:00–14:00 кухонное завтра/);
+    assert.match(own, /Ремонт Вера — выходной/);
+    assert.ok(!/сегодня/.test(ownSum) && !/сейчас занят/.test(ownSum));
     assert.ok(!/РЕМОНТ[\s\S]*Кухня Иван/.test(own), "кухонные люди не попадают под РЕМОНТ");
     assert.ok(/Ремонт Олег/.test(rep) && !/Кухня Иван/.test(rep), "админу ремонта — только ремонт");
     assert.ok(!/КУХНИ|РЕМОНТ/.test(rep), "одна секция — без заголовков, как раньше");
+    assert.match(rep, /Завтра, чт 03\.12/);
     assert.ok(/Кухня Иван/.test(kit) && !/Ремонт Олег/.test(kit));
     e2.setNow("2026-12-02T09:00:00Z");
   });
@@ -475,6 +505,57 @@ console.log("Секции: Кухни и Ремонт");
     for (const key of Object.values(K)) assert.ok(!all.includes(key));
     assert.ok(!all.includes(e2.props.BOT_TOKEN));
     assert.deepEqual(e2.warnings, []);
+  });
+}
+
+console.log("Фильтр «Все сотрудники»");
+{
+  const e4 = createEnv({ now: "2026-12-02T09:00:00Z" });
+  const o4 = e4.setup();
+  const add4 = (name, role, extra = {}) => e4.call({ action: "addPerson", key: o4.ownerKey, name, role, ...extra });
+  const mk = add4("Кухня Аня", "manager");
+  const mr = add4("Ремонт Глеб", "manager", { sec: "r" });
+  const adm = add4("Админ Все", "admin");
+  const admNo = add4("Админ Без обзора", "admin");
+  e4.call({ action: "updatePerson", key: o4.ownerKey, id: adm.id, perms: { seeAll: true } });
+  e4.call({ action: "updatePerson", key: o4.ownerKey, id: admNo.id, perms: { seeAll: false, editAll: false, archive: false, addMgr: false } });
+  const K4 = { m: e4.keyOf(mk.id), r: e4.keyOf(mr.id), a: e4.keyOf(adm.id), n: e4.keyOf(admNo.id) };
+  const sy = (key, sec) => e4.call({ action: "sync", key, sec });
+  const svv = (key, sec, hidden) => e4.call({ action: "saveView", key, sec, hidden });
+
+  t("sync отдаёт viewHidden владельцу и админу с seeAll, менеджеру — нет", () => {
+    assert.deepEqual(sy(o4.ownerKey, "k").viewHidden, []);
+    assert.deepEqual(sy(K4.a, "k").viewHidden, []);
+    assert.equal(sy(K4.m, "k").viewHidden, undefined);
+    assert.equal(sy(K4.n, "k").viewHidden, undefined, "без seeAll нет режима «Все»");
+  });
+  t("владелец сохраняет фильтр своей секции, чужие id отбрасываются", () => {
+    const r = svv(o4.ownerKey, "k", [mk.id, "нет-такого", mk.id, mr.id]);
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.hidden, [mk.id, mr.id]);
+    assert.deepEqual(sy(o4.ownerKey, "k").viewHidden, [mk.id, mr.id]);
+  });
+  t("фильтр кухни не влияет на ремонт; пустой список = все видны", () => {
+    assert.deepEqual(sy(o4.ownerKey, "r").viewHidden, [], "в ремонте по умолчанию все");
+    assert.equal(svv(o4.ownerKey, "r", [mr.id]).ok, true);
+    assert.deepEqual(sy(o4.ownerKey, "r").viewHidden, [mr.id]);
+    assert.deepEqual(sy(o4.ownerKey, "k").viewHidden, [mk.id, mr.id], "кухня не сбросилась");
+    assert.equal(svv(o4.ownerKey, "k", []).ok, true);
+    assert.deepEqual(sy(o4.ownerKey, "k").viewHidden, []);
+  });
+  t("фильтр только своего профиля: менеджер и админ без seeAll не могут, чужой профиль не пишется", () => {
+    assert.equal(svv(K4.m, "k", [mk.id]).error, "no_rights");
+    assert.equal(svv(K4.n, "k", [mk.id]).error, "no_rights");
+    assert.equal(svv(K4.a, "k", [mk.id]).ok, true);
+    assert.deepEqual(sy(K4.a, "k").viewHidden, [mk.id]);
+    assert.deepEqual(sy(o4.ownerKey, "k").viewHidden, [], "фильтр админа не затронул владельца");
+  });
+  t("saveView отклоняет не-массив; люди в таблице не удаляются", () => {
+    assert.equal(e4.call({ action: "saveView", key: o4.ownerKey, sec: "k", hidden: "all" }).error, "bad_view");
+    const before = e4.ctx.loadPeople_().length;
+    svv(o4.ownerKey, "k", [mk.id]);
+    assert.equal(e4.ctx.loadPeople_().length, before);
+    assert.equal(sy(o4.ownerKey, "k").people.find((p) => p.id === mk.id).name, "Кухня Аня");
   });
 }
 

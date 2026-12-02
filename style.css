@@ -88,6 +88,26 @@ h1 { font-family: var(--font-display); font-weight: 600; font-size: 1.6rem; lett
   color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 4px 9px;
 }
 
+.view-filter { position: relative; margin-top: 8px; }
+.view-filter-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; min-height: 40px; padding: 0 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--paper); font-size: .85rem; font-weight: 600;
+}
+.view-filter-btn .muted { color: var(--muted); font-weight: 500; }
+.view-filter-btn[aria-expanded="true"] { border-color: var(--ink); }
+.view-filter-menu {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
+  background: var(--paper); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow); max-height: min(60vh, 420px); overflow: auto; padding: 4px 0;
+}
+.view-filter-menu label.check { margin: 0; padding: 8px 14px; border-radius: 0; }
+.view-filter-menu label.check:active, .view-filter-menu label.check:hover { background: rgba(31,42,40,.06); }
+.view-filter-menu .vf-all { border-bottom: 1px solid var(--line-soft); margin-bottom: 2px; padding-bottom: 8px; }
+.board-empty {
+  padding: 36px 20px; text-align: center; color: var(--muted); font-size: .95rem; line-height: 1.45;
+}
+
 .strip { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-top: 8px; }
 .chip {
   position: relative; min-height: 52px; border-radius: 12px; border: 1px solid transparent;
@@ -260,7 +280,10 @@ button.li:active { background: var(--plaster); }
   .person-pick { grid-column: 3; margin: 0; }
   .person-pick select { width: 240px; flex: none; }
   .title-right { grid-column: 4; }
+  .view-filter { grid-column: 1; margin: 0; max-width: 260px; justify-self: start; align-self: center; }
+  .view-filter-menu { right: auto; width: 260px; }
   .strip { grid-column: 1 / -1; max-width: 560px; justify-self: center; width: 100%; margin-top: 0; }
+  .top.has-filter .strip { grid-column: 2 / -1; }
   .board-wrap { padding: 6px 24px 0; }
   .fab { right: 28px; }
 }

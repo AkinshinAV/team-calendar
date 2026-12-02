@@ -1,4 +1,4 @@
-const CACHE = "team-calendar-v3";
+const CACHE = "team-calendar-v4";
 const ASSETS = ["./", "./index.html", "./style.css", "./app.js", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./favicon.png"];
 
 self.addEventListener("install", (event) => {

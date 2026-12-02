@@ -68,7 +68,7 @@
   const errText = (code) => ERR[code] || "Ошибка: " + code;
 
   /* ---------- состояние ---------- */
-  const LS_CFG = "tc-cfg", LS_CACHE = "tc-cache", LS_PERSON = "tc-person", LS_HINT = "tc-hint-off", LS_SEC = "tc-sec";
+  const LS_CFG = "tc-cfg", LS_CACHE = "tc-cache", LS_PERSON = "tc-person", LS_HINT = "tc-hint-off", LS_SEC = "tc-sec", LS_VIEW = "tc-view";
   let cfg = null;
   let data = null;
   let fetchedAt = 0;
@@ -82,6 +82,46 @@
   const hasSecs = () => !!(data && data.secs && data.secs.length);
   const multiSec = () => !!(data && data.secs && data.secs.length > 1);
   const secName = (id) => { const s = data && data.secs && data.secs.find((x) => x.id === id); return s ? s.name : (id === "r" ? "Ремонт" : "Кухни"); };
+
+  let viewHidden = [];       // id людей, скрытых в режиме «Все» для текущей секции
+  let viewServer = false;    // сервер поддерживает saveView (есть поле viewHidden)
+  let viewDirty = false;
+  let viewSaveTimer = 0;
+  let viewMenuOpen = false;
+
+  function viewSecKey() { return (data && data.sec) || sec || "k"; }
+  function loadLocalHidden(key) {
+    try {
+      const o = JSON.parse(localStorage.getItem(LS_VIEW) || "{}");
+      return Array.isArray(o[key]) ? o[key].map(String) : [];
+    } catch (e) { return []; }
+  }
+  function saveLocalHidden(key, ids) {
+    try {
+      const o = JSON.parse(localStorage.getItem(LS_VIEW) || "{}");
+      o[key] = ids;
+      localStorage.setItem(LS_VIEW, JSON.stringify(o));
+    } catch (e) {}
+  }
+  function adoptHidden(res, fromServer) {
+    const key = (res && res.sec) || viewSecKey();
+    if (fromServer && Array.isArray(res.viewHidden)) {
+      viewServer = true;
+      if (!viewDirty) viewHidden = res.viewHidden.map(String);
+      saveLocalHidden(key, viewHidden);
+    } else if (!fromServer || !viewDirty) {
+      viewHidden = loadLocalHidden(key);
+    }
+  }
+  const isHidden = (id) => viewHidden.indexOf(id) !== -1;
+  function allPeopleList() {
+    if (!data) return [];
+    const m = me();
+    const list = data.people.filter((p) => !p.deleted || data.entries.some((e) => e.p === p.id && e.d === view.date));
+    list.sort((a, b) => (a.id === m.id ? -1 : b.id === m.id ? 1 : a.ci - b.ci));
+    return list;
+  }
+  function visiblePeople() { return allPeopleList().filter((p) => !isHidden(p.id)); }
 
   const todayStr = () => (data ? data.today : new Date().toISOString().slice(0, 10));
   const me = () => data && data.me;
@@ -167,9 +207,10 @@
       sec = res.sec; secCache[res.sec] = { res, at: fetchedAt };
       try { localStorage.setItem(LS_SEC, res.sec); } catch (e) {}
     }
+    adoptHidden(res, true);
     try { localStorage.setItem(LS_CACHE, JSON.stringify(res)); } catch (e) {}
     if (first) initView();
-    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs]);
+    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden]);
     if (sig === lastSig) return;
     lastSig = sig;
     renderAll();
@@ -208,7 +249,7 @@
   function renderAll() {
     if (!data) return;
     $("#top").hidden = false; $("#boardWrap").hidden = false; $("#connect").hidden = true;
-    renderTop(); renderSections(); renderBoard(); renderHints(); renderFab();
+    renderTop(); renderSections(); renderViewFilter(); renderBoard(); renderHints(); renderFab();
   }
 
   /* ---------- секции: Кухни / Ремонт ---------- */
@@ -232,11 +273,13 @@
     try { localStorage.setItem(LS_SEC, id); } catch (e) {}
     view.person = "self";
     try { localStorage.setItem(LS_PERSON, "self"); } catch (e) {}
+    viewMenuOpen = false; viewDirty = false;
     const c = secCache[id];
-    if (c) { data = c.res; fetchedAt = c.at; }
+    if (c) { data = c.res; fetchedAt = c.at; adoptHidden(data, Array.isArray(data.viewHidden)); }
     else {
       const m = data.people.find((p) => p.id === data.me.id);
       data = Object.assign({}, data, { sec: id, entries: [], people: m ? [m] : [] });
+      adoptHidden(data, false);
     }
     lastSig = "";
     view.date = todayStr(); view.start = addDays(todayStr(), -1);
@@ -292,7 +335,7 @@
       const vp = viewPerson();
       for (let i = 0; i < 7; i++) {
         const d = addDays(view.start, i);
-        const has = data.entries.some((e) => e.d === d && (vp === "all" || e.p === vp));
+        const has = data.entries.some((e) => e.d === d && (vp === "all" ? !isHidden(e.p) : e.p === vp));
         strip.append(el("button", {
           type: "button", class: "chip" + (d === view.date ? " sel" : "") + (d === t ? " today" : "") + (d < t ? " past" : ""),
           disabled: d < lim, onclick: () => setDate(d)
@@ -313,6 +356,71 @@
     $("#personPick").hidden = $("#personSel").hidden && !ro;
   }
 
+  function renderViewFilter() {
+    const box = $("#viewFilter");
+    const show = canSeeOthers() && viewPerson() === "all";
+    box.hidden = !show;
+    $("#top").classList.toggle("has-filter", show);
+    if (!show) { viewMenuOpen = false; box.replaceChildren(); return; }
+    const all = allPeopleList();
+    const vis = all.filter((p) => !isHidden(p.id)).length;
+    const btn = el("button", {
+      type: "button", class: "view-filter-btn", id: "viewFilterBtn",
+      "aria-expanded": viewMenuOpen ? "true" : "false", "aria-haspopup": "true",
+      onclick: (ev) => { ev.stopPropagation(); viewMenuOpen = !viewMenuOpen; renderViewFilter(); }
+    }, el("span", { text: vis === all.length ? "Все сотрудники" : "Показаны " + vis + " из " + all.length }),
+      el("span", { class: "muted", text: viewMenuOpen ? "▴" : "▾" }));
+    box.replaceChildren(btn);
+    if (!viewMenuOpen) return;
+    const menu = el("div", { class: "view-filter-menu", role: "group", "aria-label": "Кого показать", onclick: (ev) => ev.stopPropagation() });
+    const toggleAll = el("input", { type: "checkbox" });
+    toggleAll.checked = vis === all.length;
+    toggleAll.indeterminate = vis > 0 && vis < all.length;
+    toggleAll.addEventListener("change", () => setHiddenMany(all.map((p) => p.id), !toggleAll.checked));
+    menu.append(el("label", { class: "check vf-all" }, toggleAll, "Все"));
+    all.forEach((p) => {
+      const cb = el("input", { type: "checkbox" });
+      cb.checked = !isHidden(p.id);
+      cb.addEventListener("change", () => setHidden(p.id, !cb.checked));
+      menu.append(el("label", { class: "check" }, cb, p.name + (p.id === me().id ? " (я)" : "") + (p.deleted ? " (архив)" : "")));
+    });
+    box.append(menu);
+  }
+
+  function setHidden(id, hide) {
+    const next = hide ? viewHidden.concat([id]) : viewHidden.filter((x) => x !== id);
+    commitHidden(next);
+  }
+  function setHiddenMany(ids, hide) {
+    commitHidden(hide ? ids.slice() : []);
+  }
+  function commitHidden(ids) {
+    const seen = {};
+    viewHidden = ids.filter((id) => (seen[id] ? false : (seen[id] = true)));
+    viewDirty = true;
+    saveLocalHidden(viewSecKey(), viewHidden);
+    renderAll();
+    queueSaveView();
+  }
+  function queueSaveView() {
+    clearTimeout(viewSaveTimer);
+    viewSaveTimer = setTimeout(async () => {
+      const hidden = viewHidden.slice();
+      const res = await post({ action: "saveView", hidden: hidden });
+      if (res.ok) {
+        viewServer = true;
+        if (Array.isArray(res.hidden) && !viewDirty) viewHidden = res.hidden.map(String);
+        // если пользователь успел снова поменять — не затираем, просто подтверждаем успешную отправку этого снимка
+        if (viewHidden.join("\0") === hidden.join("\0")) viewDirty = false;
+        saveLocalHidden(viewSecKey(), viewHidden);
+      } else if (res.error === "bad_action") {
+        viewServer = false; viewDirty = false;
+      }
+    }, 400);
+  }
+  document.addEventListener("click", () => { if (viewMenuOpen) { viewMenuOpen = false; renderViewFilter(); } });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && viewMenuOpen) { viewMenuOpen = false; renderViewFilter(); } });
+
   const busyMinutes = (list) => list.reduce((s, e) => s + (toMin(e.t) - toMin(e.f)), 0);
   const nowMinutes = () => (data ? data.nowMin + (Date.now() - fetchedAt) / 60000 : 0);
 
@@ -326,9 +434,11 @@
         cols.push({ date: d, pid: vp, head: cap(DOW[dow(d)]) + ", " + dayNum(d), today: d === t });
       }
     } else if (vp === "all") {
-      const m = me();
-      const people = data.people.filter((p) => !p.deleted || data.entries.some((e) => e.p === p.id && e.d === view.date));
-      people.sort((a, b) => (a.id === m.id ? -1 : b.id === m.id ? 1 : a.ci - b.ci));
+      const people = visiblePeople();
+      if (!people.length) {
+        board.append(el("div", { class: "board-empty", text: "Никто не выбран. Отметьте сотрудников в фильтре выше." }));
+        return;
+      }
       people.forEach((p) => cols.push({ date: view.date, pid: p.id, person: p, head: p.name }));
     } else {
       cols.push({ date: view.date, pid: vp, head: cap(DOW[dow(view.date)]) + ", " + dayNum(view.date), today: view.date === t });
@@ -815,7 +925,7 @@
         for (let i = 0; i < 60; i += 5) ms.append(el("option", { value: i, text: pad(i) }));
         hs.value = Math.floor(tm / 60); ms.value = tm % 60;
         const err = el("div", { class: "err" });
-        body.append(el("p", { class: "note", text: "Каждый день в выбранное время бот присылает отмеченным админам занятость каждого менеджера на сегодня. Время московское, срабатывает с точностью до 15 минут." }));
+        body.append(el("p", { class: "note", text: "Каждый день в выбранное время бот присылает отмеченным админам занятость каждого менеджера на завтра. Время отправки московское, срабатывает с точностью до 15 минут." }));
         body.append(el("div", { class: "field" }, el("label", { text: "Время отправки" }), el("div", { class: "tsel", style: "max-width:200px" }, hs, el("em", { text: ":" }), ms)));
         const sv = el("button", { class: "btn small", type: "button", style: "align-self:flex-start;margin-bottom:12px" }, "Сохранить время");
         sv.addEventListener("click", async () => {
@@ -871,7 +981,7 @@
     if (!data) {
       try {
         const c = JSON.parse(localStorage.getItem(LS_CACHE));
-        if (c && c.me && c.people) { data = c; fetchedAt = Date.now(); if (c.sec) sec = c.sec; initView(); renderAll(); }
+        if (c && c.me && c.people) { data = c; fetchedAt = Date.now(); if (c.sec) sec = c.sec; adoptHidden(c, Array.isArray(c.viewHidden)); initView(); renderAll(); }
       } catch (e) {}
     }
     syncNow(); startPolling();

@@ -25,7 +25,7 @@ var H_PEOPLE = ["ID", "Имя", "Роль", "Видит всех", "Редакт
 var H_ENTRIES = ["ID", "Сотрудник (ID)", "Сотрудник", "Дата", "С", "По", "Комментарий", "Создана", "Изменена", "Удалена", "Кто менял"];
 var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало", "Секция"];
 var SEC_IDS = ["k", "r"];
-var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow"];
+var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow", "saveView"];
 
 /* ---------- время ---------- */
 
@@ -147,6 +147,7 @@ function route_(c, action, body) {
   if (action === "reissue") return handleReissue_(c, body);
   if (action === "getLink") return handleGetLink_(c, body);
   if (action === "saveSettings") return handleSaveSettings_(c, body);
+  if (action === "saveView") return handleSaveView_(c, body);
   if (action === "tgRefresh") return handleTgRefresh_(c, body);
   if (action === "sendSummaryNow") return handleSummaryNow_(c, body);
   return fail_("bad_action");
@@ -569,8 +570,55 @@ function handleSync_(c, body) {
     sec: c.sec,
     secs: secList_(c.u)
   };
+  if (c.P.seeAll) res.viewHidden = loadViewHidden_(c);
   if (c.P.owner) res.settings = settings_(c);
   return res;
+}
+
+function viewKey_(c) {
+  return "V_" + c.u.id + "_" + c.sec;
+}
+
+function loadViewHidden_(c) {
+  var raw = c.props.getProperty(viewKey_(c));
+  if (!raw) return [];
+  try {
+    var a = JSON.parse(raw);
+    if (Object.prototype.toString.call(a) !== "[object Array]") return [];
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < a.length; i++) {
+      var id = str_(a[i]);
+      if (!c.byId[id]) continue;
+      if (seen[id]) continue;
+      seen[id] = true;
+      out.push(id);
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+function handleSaveView_(c, body) {
+  if (!c.P.seeAll) return fail_("no_rights");
+  var raw = body.hidden;
+  if (raw === undefined) raw = [];
+  if (raw === null) raw = [];
+  if (Object.prototype.toString.call(raw) !== "[object Array]") return fail_("bad_view");
+  var out = [];
+  var seen = {};
+  var max = raw.length;
+  if (max > 200) max = 200;
+  for (var i = 0; i < max; i++) {
+    var id = str_(raw[i]);
+    if (!c.byId[id]) continue;
+    if (seen[id]) continue;
+    seen[id] = true;
+    out.push(id);
+  }
+  c.props.setProperty(viewKey_(c), JSON.stringify(out));
+  return { ok: true, hidden: out };
 }
 
 function chatMap_(props) {
@@ -1013,7 +1061,21 @@ function monthGen_(ds) {
   return ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"][Number(ds.slice(5, 7)) - 1];
 }
 
-function summaryLines_(people, entries, today, nowM, sec) {
+function summaryDay_() {
+  return addDays_(today_(), 1);
+}
+
+function summaryHead_(d) {
+  return "Завтра, " + weekdayShort_(d) + " " + two_(Number(d.slice(8, 10))) + "." + two_(Number(d.slice(5, 7)));
+}
+
+function isFullDay_(e) {
+  if (e.f !== "09:00") return false;
+  if (e.t !== "20:00") return false;
+  return true;
+}
+
+function summaryLines_(people, entries, day, sec) {
   var lines = [];
   var count = 0;
   for (var i = 0; i < people.length; i++) {
@@ -1027,7 +1089,7 @@ function summaryLines_(people, entries, today, nowM, sec) {
       var e = entries[j];
       if (e.deleted !== "") continue;
       if (e.pid !== p.id) continue;
-      if (e.d !== today) continue;
+      if (e.d !== day) continue;
       mine.push(e);
     }
     mine.sort(function (a, b) { return toMin_(a.f) - toMin_(b.f); });
@@ -1036,15 +1098,20 @@ function summaryLines_(people, entries, today, nowM, sec) {
       lines.push(p.name + " — свободен весь день");
       continue;
     }
-    var busyUntil = -1;
-    for (var m = 0; m < mine.length; m++) {
-      if (toMin_(mine[m].f) <= nowM) {
-        if (nowM < toMin_(mine[m].t)) busyUntil = toMin_(mine[m].t);
+    if (mine.length === 1) {
+      if (isFullDay_(mine[0])) {
+        var cmt = mine[0].c.toLowerCase();
+        if (cmt === "выходной") {
+          lines.push(p.name + " — выходной");
+          continue;
+        }
+        if (cmt === "свободен") {
+          lines.push(p.name + " — свободен весь день");
+          continue;
+        }
       }
     }
-    var head = p.name;
-    if (busyUntil >= 0) head = head + " — сейчас занят до " + fmtMin_(busyUntil);
-    lines.push(head);
+    lines.push(p.name);
     for (var n = 0; n < mine.length; n++) {
       lines.push(mine[n].f + "–" + mine[n].t + (mine[n].c === "" ? "" : " " + mine[n].c));
     }
@@ -1053,14 +1120,14 @@ function summaryLines_(people, entries, today, nowM, sec) {
 }
 
 // entriesBy: { k: [...], r: [...] }; secs: какие секции показать получателю.
-// Секция попадает в сводку, если в ней есть менеджеры. Заголовки секций пишутся,
-// когда в сводке больше одной секции; с одной секцией текст такой же, как раньше.
-function summaryText_(people, entriesBy, today, nowM, secs) {
+// Дата сводки — завтра относительно момента отправки. Секция попадает в сводку,
+// если в ней есть менеджеры. Заголовки секций — когда секций больше одной.
+function summaryText_(people, entriesBy, day, secs) {
   var out = [];
-  out.push("Занятость на сегодня — " + weekdayShort_(today) + ", " + Number(today.slice(8, 10)) + " " + monthGen_(today));
+  out.push(summaryHead_(day));
   var blocks = [];
   for (var i = 0; i < secs.length; i++) {
-    var b = summaryLines_(people, entriesBy[secs[i]], today, nowM, secs[i]);
+    var b = summaryLines_(people, entriesBy[secs[i]], day, secs[i]);
     if (b.count > 0) blocks.push({ sec: secs[i], lines: b.lines });
   }
   if (blocks.length === 0) {
@@ -1114,7 +1181,7 @@ function sendSummaryCore_() {
       noChat++;
       continue;
     }
-    var text = summaryText_(people, entriesBy, today_(), nowMin_(), userSecs_(p));
+    var text = summaryText_(people, entriesBy, summaryDay_(), userSecs_(p));
     var parts = splitText_(text, 3800);
     var ok = true;
     for (var k = 0; k < parts.length; k++) {
