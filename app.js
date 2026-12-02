@@ -142,6 +142,7 @@
     syncing = false;
     if (!res.ok) {
       if (res.error === "forbidden") { showForbidden(); return; }
+      if (!data && res.error === "bad_response") { stopPolling(); showConnect("Сервер календаря по этой ссылке не отвечает — похоже, в ссылке неверный адрес скрипта. Попроси у владельца актуальную ссылку и вставь её."); return; }
       setStatus("err", res.error === "network" ? "Нет связи" : "Ошибка");
       return;
     }
