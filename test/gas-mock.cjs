@@ -34,7 +34,7 @@ function createEnv(opts = {}) {
   };
 
   function makeSheet(name) {
-    const sh = { name, cells: [], formats: {}, max: 1000, frozen: 0 };
+    const sh = { name, cells: [], formats: {}, max: 1000, maxCols: 26, frozen: 0 };
     sh.api = {
       getName: () => sh.name,
       setName: (n) => { sh.name = n; },
@@ -44,11 +44,14 @@ function createEnv(opts = {}) {
         return last;
       },
       getMaxRows: () => sh.max,
+      getMaxColumns: () => sh.maxCols,
+      insertColumnsAfter: (after, n) => { sh.maxCols += n; },
       insertRowsAfter: (after, n) => { sh.max += n; },
       setFrozenRows: (n) => { sh.frozen = n; },
       getRange: (r, c, nr = 1, nc = 1) => {
         if (r > sh.max) throw new Error("Координаты диапазона вне размеров листа.");
         if (r + nr - 1 > sh.max) throw new Error("Координаты диапазона вне размеров листа.");
+        if (c + nc - 1 > sh.maxCols) throw new Error("Координаты диапазона вне размеров листа.");
         const range = {
           getValues: () => {
             const out = [];

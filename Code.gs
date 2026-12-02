@@ -9,7 +9,7 @@
 var BOT_NAME = "kalendar_zanyatosti_akv_bot";
 var SITE_URL = "https://akinshinav.github.io/team-calendar/";
 // Адрес веб-приложения /exec. getUrl() иногда возвращает неверный адрес, поэтому сначала берём этот.
-var EXEC_URL = "https://script.google.com/macros/s/AKfycbwS0zSnfUKkOf8BouDyzXjPOXOa9LvBxiiwHcA3XH6bXiWvlGsB8dSPb2lX2zyAr0uTUQ/exec";
+var EXEC_URL = "https://script.google.com/macros/s/AKfycbxUPEkQUDHtqhJRA1rKG-iNW5QRpW_QkcW5DpzyZ6e6G-sR8z2R4A6J515fSr5mEzgAyw/exec";
 var TZ = "Europe/Moscow";
 var DAY_START = 540;
 var DAY_END = 1200;
@@ -19,10 +19,12 @@ var AMP = String.fromCharCode(38);
 
 var SH_PEOPLE = "Люди";
 var SH_ENTRIES = "Записи";
+var SH_ENTRIES_R = "Записи ремонт";
 var SH_LOG = "Журнал";
-var H_PEOPLE = ["ID", "Имя", "Роль", "Видит всех", "Редактирует всех", "Архив и журнал", "Добавляет менеджеров", "Telegram", "Сводка в Telegram", "Статус", "Создан", "Кем создан"];
+var H_PEOPLE = ["ID", "Имя", "Роль", "Видит всех", "Редактирует всех", "Архив и журнал", "Добавляет менеджеров", "Telegram", "Сводка в Telegram", "Статус", "Создан", "Кем создан", "Секция"];
 var H_ENTRIES = ["ID", "Сотрудник (ID)", "Сотрудник", "Дата", "С", "По", "Комментарий", "Создана", "Изменена", "Удалена", "Кто менял"];
-var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало"];
+var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало", "Секция"];
+var SEC_IDS = ["k", "r"];
 var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow"];
 
 /* ---------- время ---------- */
@@ -112,12 +114,18 @@ function doPost(e) {
     var body = JSON.parse(e.postData.contents);
     if (!body) return json_(fail_("bad_action"));
     var action = String(body.action);
-    if (WRITE_ACTIONS.indexOf(action) !== -1) {
+    var mustLock = WRITE_ACTIONS.indexOf(action) !== -1;
+    if (needMigrate_()) mustLock = true;
+    if (mustLock) {
       lock.waitLock(25000);
       locked = true;
     }
+    migrate_();
     var c = load_(body.key);
     if (!c) return json_(fail_("forbidden"));
+    var sp = pickSec_(c, body.sec);
+    c.sec = sp.sec;
+    c.secDenied = sp.denied;
     return json_(route_(c, action, body));
   } catch (err) {
     return json_(fail_(errorText_(err)));
@@ -160,9 +168,15 @@ function ensureRows_(sh, last) {
   if (last > max) sh.insertRowsAfter(max, last - max + 200);
 }
 
+function ensureCols_(sh, n) {
+  var max = sh.getMaxColumns();
+  if (max < n) sh.insertColumnsAfter(max, n - max);
+}
+
 function ensureSheet_(ss, name, headers) {
   var sh = ss.getSheetByName(name);
   if (!sh) sh = ss.insertSheet(name);
+  ensureCols_(sh, headers.length);
   var rg = sh.getRange(1, 1, 1, headers.length);
   rg.setNumberFormat("@");
   rg.setValues([headers]);
@@ -239,12 +253,125 @@ function personFromRow_(r, idx) {
     summary: yes_(r[8]),
     active: str_(r[9]) !== "удалён",
     created: str_(r[10]),
-    by: str_(r[11])
+    by: str_(r[11]),
+    sec: str_(r[2]) === "owner" ? "kr" : secOf_(r[12])
   };
 }
 
 function personRow_(p) {
-  return [p.id, p.name, p.role, yn_(p.seeAll), yn_(p.editAll), yn_(p.archive), yn_(p.addMgr), p.tg, yn_(p.summary), p.active ? "активен" : "удалён", p.created, p.by];
+  return [p.id, p.name, p.role, yn_(p.seeAll), yn_(p.editAll), yn_(p.archive), yn_(p.addMgr), p.tg, yn_(p.summary), p.active ? "активен" : "удалён", p.created, p.by, secLabel_(p.sec)];
+}
+
+/* ---------- секции: Кухни (k), Ремонт (r) ---------- */
+
+function secOf_(label) {
+  var t = str_(label).trim().toLowerCase();
+  if (t === "обе") return "kr";
+  if (t === "ремонт") return "r";
+  return "k";
+}
+
+function secLabel_(sec) {
+  if (sec === "kr") return "Обе";
+  if (sec === "r") return "Ремонт";
+  return "Кухни";
+}
+
+function secName_(id) {
+  return id === "r" ? "Ремонт" : "Кухни";
+}
+
+function validSec_(raw, fallback) {
+  var t = str_(raw);
+  if (t === "k") return "k";
+  if (t === "r") return "r";
+  if (t === "kr") return "kr";
+  return fallback;
+}
+
+function hasSec_(p, sec) {
+  if (p.role === "owner") return true;
+  return p.sec.indexOf(sec) !== -1;
+}
+
+function userSecs_(p) {
+  var out = [];
+  for (var i = 0; i < SEC_IDS.length; i++) {
+    if (hasSec_(p, SEC_IDS[i])) out.push(SEC_IDS[i]);
+  }
+  return out;
+}
+
+function secList_(p) {
+  var ids = userSecs_(p);
+  var out = [];
+  for (var i = 0; i < ids.length; i++) out.push({ id: ids[i], name: secName_(ids[i]) });
+  return out;
+}
+
+function pickSec_(c, raw) {
+  var mine = userSecs_(c.u);
+  var want = str_(raw);
+  if (want === "k") {
+    if (hasSec_(c.u, want)) return { sec: want, denied: false };
+    return { sec: mine[0], denied: true };
+  }
+  if (want === "r") {
+    if (hasSec_(c.u, want)) return { sec: want, denied: false };
+    return { sec: mine[0], denied: true };
+  }
+  return { sec: mine[0], denied: false };
+}
+
+function entriesSheet_(sec, create) {
+  var ss = ss_();
+  var name = sec === "r" ? SH_ENTRIES_R : SH_ENTRIES;
+  var sh = ss.getSheetByName(name);
+  if (!sh) {
+    if (create) sh = ensureSheet_(ss, name, H_ENTRIES);
+  }
+  return sh;
+}
+
+function needMigrate_() {
+  return PropertiesService.getScriptProperties().getProperty("SEC_V") !== "1";
+}
+
+function migrate_() {
+  if (!needMigrate_()) return;
+  var ss = ss_();
+  var ps = ss.getSheetByName(SH_PEOPLE);
+  if (!ps) return;
+  var ncol = H_PEOPLE.length;
+  ensureCols_(ps, ncol);
+  var hr = ps.getRange(1, ncol, 1, 1);
+  hr.setNumberFormat("@");
+  hr.setValues([[H_PEOPLE[ncol - 1]]]);
+  hr.setFontWeight("bold");
+  var last = ps.getLastRow();
+  if (last >= 2) {
+    var rows = ps.getRange(2, 1, last - 1, ncol).getValues();
+    var col = [];
+    for (var i = 0; i < rows.length; i++) {
+      var cur = str_(rows[i][ncol - 1]);
+      if (str_(rows[i][0]) === "") col.push([cur]);
+      else if (str_(rows[i][2]) === "owner") col.push(["Обе"]);
+      else col.push([secLabel_(secOf_(cur))]);
+    }
+    var cr = ps.getRange(2, ncol, rows.length, 1);
+    cr.setNumberFormat("@");
+    cr.setValues(col);
+  }
+  ensureSheet_(ss, SH_ENTRIES_R, H_ENTRIES);
+  var lg = ss.getSheetByName(SH_LOG);
+  if (lg) {
+    ensureCols_(lg, H_LOG.length);
+    var lr = lg.getRange(1, H_LOG.length, 1, 1);
+    lr.setNumberFormat("@");
+    lr.setValues([[H_LOG[H_LOG.length - 1]]]);
+    lr.setFontWeight("bold");
+  }
+  PropertiesService.getScriptProperties().setProperty("SEC_V", "1");
 }
 
 function loadPeople_() {
@@ -315,6 +442,7 @@ function perms_(u) {
 function canEdit_(c, target, d) {
   if (!target) return false;
   if (!target.active) return false;
+  if (!hasSec_(target, c.sec)) return false;
   if (c.P.editAll) return true;
   if (target.id !== c.u.id) return false;
   return d >= c.today;
@@ -325,6 +453,7 @@ function canSeeEntry_(c, pid, d) {
   if (!c.P.seeAll) return false;
   var target = c.byId[pid];
   if (!target) return false;
+  if (!hasSec_(target, c.sec)) return false;
   if (!target.active) {
     if (!c.P.archive) return false;
     return d < c.today;
@@ -356,9 +485,12 @@ function entryRow_(e) {
   return [e.id, e.pid, e.pname, e.d, e.f, e.t, e.c, e.created, e.updated, e.deleted, e.by];
 }
 
-function loadEntries_() {
-  var sh = ss_().getSheetByName(SH_ENTRIES);
-  if (!sh) throw new Error("not_setup");
+function loadEntries_(sec) {
+  var sh = entriesSheet_(sec, false);
+  if (!sh) {
+    if (sec === "r") return [];
+    throw new Error("not_setup");
+  }
   var rows = readRows_(sh, H_ENTRIES.length);
   var list = [];
   for (var i = 0; i < rows.length; i++) {
@@ -367,8 +499,8 @@ function loadEntries_() {
   return list;
 }
 
-function saveEntry_(e) {
-  writeRow_(ss_().getSheetByName(SH_ENTRIES), e.row, entryRow_(e));
+function saveEntry_(e, sec) {
+  writeRow_(entriesSheet_(sec, true), e.row, entryRow_(e));
 }
 
 function describe_(e) {
@@ -377,8 +509,8 @@ function describe_(e) {
   return s;
 }
 
-function log_(actor, action, whom, date, was, now) {
-  appendRow_(ss_().getSheetByName(SH_LOG), [nowStr_(), actor, action, whom, date, was, now]);
+function log_(actor, action, whom, date, was, now, sec) {
+  appendRow_(ss_().getSheetByName(SH_LOG), [nowStr_(), actor, action, whom, date, was, now, sec ? sec : ""]);
 }
 
 function cleanText_(s, max) {
@@ -399,7 +531,7 @@ function handleSync_(c, body) {
   }
   if (daysBetween_(from, to) > MAX_RANGE_DAYS) to = addDays_(from, MAX_RANGE_DAYS);
 
-  var entries = loadEntries_();
+  var entries = loadEntries_(c.sec);
   var outE = [];
   for (var i = 0; i < entries.length; i++) {
     var e = entries[i];
@@ -416,8 +548,10 @@ function handleSync_(c, body) {
     var show = false;
     if (p.id === c.u.id) show = true;
     else if (c.P.seeAll) {
-      if (p.active) show = true;
-      else if (c.P.archive) show = true;
+      if (hasSec_(p, c.sec)) {
+        if (p.active) show = true;
+        else if (c.P.archive) show = true;
+      }
     }
     if (show) outP.push({ id: p.id, name: p.name, role: p.role, ci: p.ci, deleted: !p.active });
   }
@@ -431,7 +565,9 @@ function handleSync_(c, body) {
     entries: outE,
     manage: manageList_(c),
     dayStart: DAY_START,
-    dayEnd: DAY_END
+    dayEnd: DAY_END,
+    sec: c.sec,
+    secs: secList_(c.u)
   };
   if (c.P.owner) res.settings = settings_(c);
   return res;
@@ -459,11 +595,11 @@ function manageList_(c) {
       out.push({
         id: p.id, name: p.name, role: p.role,
         seeAll: p.seeAll, editAll: p.editAll, archive: p.archive, addMgr: p.addMgr,
-        tg: p.tg, tgStatus: tgStatus_(c, chats, p), summary: p.summary, ci: p.ci
+        tg: p.tg, tgStatus: tgStatus_(c, chats, p), summary: p.summary, ci: p.ci, sec: p.sec
       });
     } else if (c.P.addMgr) {
       if (p.role === "manager") {
-        if (p.by === c.u.id) out.push({ id: p.id, name: p.name, role: p.role, ci: p.ci });
+        if (p.by === c.u.id) out.push({ id: p.id, name: p.name, role: p.role, ci: p.ci, sec: p.sec });
       }
     }
   }
@@ -481,7 +617,8 @@ function settings_(c) {
 function handleSave_(c, body) {
   var inp = body.entry;
   if (!inp) return fail_("bad_entry");
-  var entries = loadEntries_();
+  if (c.secDenied) return fail_("no_rights");
+  var entries = loadEntries_(c.sec);
   var existing = null;
   if (inp.id) {
     for (var i = 0; i < entries.length; i++) {
@@ -493,6 +630,7 @@ function handleSave_(c, body) {
   var pid = existing ? existing.pid : String(inp.person);
   var target = c.byId[pid];
   if (!target) return fail_("bad_person");
+  if (!hasSec_(target, c.sec)) return fail_("bad_person");
   if (!isDate_(inp.date)) return fail_("bad_date");
   var d = inp.date;
   if (daysBetween_(c.today, d) > 400) return fail_("bad_date");
@@ -535,8 +673,8 @@ function handleSave_(c, body) {
     existing.c = text;
     existing.updated = stamp;
     existing.by = c.u.id;
-    saveEntry_(existing);
-    log_(c.u.name, "изменил запись", target.name, d, was, d + " " + describe_(existing));
+    saveEntry_(existing, c.sec);
+    log_(c.u.name, "изменил запись", target.name, d, was, d + " " + describe_(existing), secName_(c.sec));
     return { ok: true, entry: { id: existing.id, p: pid, d: d, f: existing.f, t: existing.t, c: text, u: stamp } };
   }
   var fresh = {
@@ -544,17 +682,18 @@ function handleSave_(c, body) {
     f: fmtMin_(f), t: fmtMin_(t), c: text,
     created: stamp, updated: stamp, deleted: "", by: c.u.id
   };
-  var sh = ss_().getSheetByName(SH_ENTRIES);
+  var sh = entriesSheet_(c.sec, true);
   var row = sh.getLastRow() + 1;
   if (row < 2) row = 2;
   fresh.row = row;
-  saveEntry_(fresh);
-  log_(c.u.name, "добавил запись", target.name, d, "", describe_(fresh));
+  saveEntry_(fresh, c.sec);
+  log_(c.u.name, "добавил запись", target.name, d, "", describe_(fresh), secName_(c.sec));
   return { ok: true, entry: { id: fresh.id, p: pid, d: d, f: fresh.f, t: fresh.t, c: text, u: stamp } };
 }
 
 function handleRemove_(c, body) {
-  var entries = loadEntries_();
+  if (c.secDenied) return fail_("no_rights");
+  var entries = loadEntries_(c.sec);
   var e = null;
   for (var i = 0; i < entries.length; i++) {
     if (entries[i].id === String(body.id)) e = entries[i];
@@ -566,8 +705,8 @@ function handleRemove_(c, body) {
   e.deleted = nowStr_();
   e.updated = e.deleted;
   e.by = c.u.id;
-  saveEntry_(e);
-  log_(c.u.name, "удалил запись", target.name, e.d, describe_(e), "");
+  saveEntry_(e, c.sec);
+  log_(c.u.name, "удалил запись", target.name, e.d, describe_(e), "", secName_(c.sec));
   return { ok: true };
 }
 
@@ -585,7 +724,14 @@ function handleJournal_(c, body) {
     var rows = sh.getRange(start, 1, last - start + 1, H_LOG.length).getValues();
     for (var i = rows.length - 1; i >= 0; i--) {
       var r = rows[i];
-      out.push({ t: str_(r[0]), who: str_(r[1]), act: str_(r[2]), whom: str_(r[3]), d: cellDate_(r[4]), was: str_(r[5]), now: str_(r[6]) });
+      var rs = str_(r[7]);
+      if (rs === "Кухни") {
+        if (!hasSec_(c.u, "k")) continue;
+      }
+      if (rs === "Ремонт") {
+        if (!hasSec_(c.u, "r")) continue;
+      }
+      out.push({ t: str_(r[0]), who: str_(r[1]), act: str_(r[2]), whom: str_(r[3]), d: cellDate_(r[4]), was: str_(r[5]), now: str_(r[6]), sec: rs });
     }
   }
   return { ok: true, rows: out };
@@ -622,6 +768,16 @@ function handleAddPerson_(c, body) {
   }
   var name = cleanName_(body.name);
   if (name === "") return fail_("bad_name");
+  var psec = "k";
+  if (c.P.owner) {
+    psec = validSec_(body.sec, "k");
+  } else {
+    var mine = userSecs_(c.u);
+    psec = validSec_(body.sec, mine.length === 1 ? mine[0] : c.sec);
+    for (var si = 0; si < psec.length; si++) {
+      if (!hasSec_(c.u, psec.charAt(si))) return fail_("no_rights");
+    }
+  }
   var tg = "";
   if (c.P.owner) {
     tg = normTg_(body.telegram);
@@ -633,12 +789,12 @@ function handleAddPerson_(c, body) {
   var p = {
     row: row, ci: row - 2, id: newId_("p"), name: name, role: role,
     seeAll: role === "admin", editAll: false, archive: false, addMgr: false,
-    tg: tg, summary: false, active: true, created: nowStr_(), by: c.u.id
+    tg: tg, summary: false, active: true, created: nowStr_(), by: c.u.id, sec: psec
   };
   savePerson_(p);
   var key = newKey_();
   c.props.setProperty("K_" + p.id, key);
-  log_(c.u.name, "добавил человека", name, "", "", role === "admin" ? "админ" : "менеджер");
+  log_(c.u.name, "добавил человека", name, "", "", role === "admin" ? "админ" : "менеджер", secLabel_(psec));
   return { ok: true, id: p.id, key: key };
 }
 
@@ -663,7 +819,7 @@ function handleUpdatePerson_(c, body) {
   var p = c.byId[String(body.id)];
   if (!p) return fail_("bad_person");
   if (!p.active) return fail_("bad_person");
-  var before = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет");
+  var before = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет") + ", секция: " + secLabel_(p.sec);
 
   if (body.name !== undefined) {
     var name = cleanName_(body.name);
@@ -677,6 +833,11 @@ function handleUpdatePerson_(c, body) {
   }
   if (body.summary !== undefined) p.summary = body.summary === true;
   if (p.role !== "owner") {
+    if (body.sec !== undefined) {
+      var ns = validSec_(body.sec, "");
+      if (ns === "") return fail_("bad_section");
+      p.sec = ns;
+    }
     if (body.role !== undefined) {
       var role = String(body.role);
       if (role !== "admin") {
@@ -700,8 +861,8 @@ function handleUpdatePerson_(c, body) {
     }
   }
   savePerson_(p);
-  var after = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет");
-  if (after !== before) log_(c.u.name, "изменил человека", p.name, "", before, after);
+  var after = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет") + ", секция: " + secLabel_(p.sec);
+  if (after !== before) log_(c.u.name, "изменил человека", p.name, "", before, after, secLabel_(p.sec));
   return { ok: true };
 }
 
@@ -715,7 +876,7 @@ function handleRemovePerson_(c, body) {
   p.summary = false;
   savePerson_(p);
   c.props.deleteProperty("K_" + p.id);
-  log_(c.u.name, "удалил человека", p.name, "", roleText_(p), "");
+  log_(c.u.name, "удалил человека", p.name, "", roleText_(p), "", secLabel_(p.sec));
   return { ok: true };
 }
 
@@ -726,7 +887,7 @@ function handleReissue_(c, body) {
   if (!p.active) return fail_("bad_person");
   var key = newKey_();
   c.props.setProperty("K_" + p.id, key);
-  log_(c.u.name, "перевыпустил ссылку", p.name, "", "", "");
+  log_(c.u.name, "перевыпустил ссылку", p.name, "", "", "", secLabel_(p.sec));
   return { ok: true, key: key };
 }
 
@@ -852,15 +1013,15 @@ function monthGen_(ds) {
   return ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"][Number(ds.slice(5, 7)) - 1];
 }
 
-function summaryText_(people, entries, today, nowM) {
+function summaryLines_(people, entries, today, nowM, sec) {
   var lines = [];
-  lines.push("Занятость на сегодня — " + weekdayShort_(today) + ", " + Number(today.slice(8, 10)) + " " + monthGen_(today));
-  var any = false;
+  var count = 0;
   for (var i = 0; i < people.length; i++) {
     var p = people[i];
     if (!p.active) continue;
     if (p.role !== "manager") continue;
-    any = true;
+    if (!hasSec_(p, sec)) continue;
+    count++;
     var mine = [];
     for (var j = 0; j < entries.length; j++) {
       var e = entries[j];
@@ -888,8 +1049,32 @@ function summaryText_(people, entries, today, nowM) {
       lines.push(mine[n].f + "–" + mine[n].t + (mine[n].c === "" ? "" : " " + mine[n].c));
     }
   }
-  if (!any) lines.push("", "Менеджеров пока нет.");
-  return lines.join("\n");
+  return { lines: lines, count: count };
+}
+
+// entriesBy: { k: [...], r: [...] }; secs: какие секции показать получателю.
+// Секция попадает в сводку, если в ней есть менеджеры. Заголовки секций пишутся,
+// когда в сводке больше одной секции; с одной секцией текст такой же, как раньше.
+function summaryText_(people, entriesBy, today, nowM, secs) {
+  var out = [];
+  out.push("Занятость на сегодня — " + weekdayShort_(today) + ", " + Number(today.slice(8, 10)) + " " + monthGen_(today));
+  var blocks = [];
+  for (var i = 0; i < secs.length; i++) {
+    var b = summaryLines_(people, entriesBy[secs[i]], today, nowM, secs[i]);
+    if (b.count > 0) blocks.push({ sec: secs[i], lines: b.lines });
+  }
+  if (blocks.length === 0) {
+    out.push("", "Менеджеров пока нет.");
+    return out.join("\n");
+  }
+  for (var k = 0; k < blocks.length; k++) {
+    if (blocks.length > 1) {
+      out.push("");
+      out.push(secName_(blocks[k].sec).toUpperCase());
+    }
+    for (var n = 0; n < blocks[k].lines.length; n++) out.push(blocks[k].lines[n]);
+  }
+  return out.join("\n");
 }
 
 function splitText_(text, max) {
@@ -915,9 +1100,7 @@ function sendSummaryCore_() {
   pollTelegram_();
   var map = chatMap_(props);
   var people = loadPeople_();
-  var entries = loadEntries_();
-  var text = summaryText_(people, entries, today_(), nowMin_());
-  var parts = splitText_(text, 3800);
+  var entriesBy = { k: loadEntries_("k"), r: loadEntries_("r") };
   var sent = 0;
   var noChat = 0;
   var failed = 0;
@@ -931,6 +1114,8 @@ function sendSummaryCore_() {
       noChat++;
       continue;
     }
+    var text = summaryText_(people, entriesBy, today_(), nowMin_(), userSecs_(p));
+    var parts = splitText_(text, 3800);
     var ok = true;
     for (var k = 0; k < parts.length; k++) {
       var r = tgCall_("sendMessage", { chat_id: chat, text: parts[k] });
@@ -1011,6 +1196,7 @@ function setup() {
   }
   ensureSheet_(ss, SH_PEOPLE, H_PEOPLE);
   ensureSheet_(ss, SH_ENTRIES, H_ENTRIES);
+  ensureSheet_(ss, SH_ENTRIES_R, H_ENTRIES);
   ensureSheet_(ss, SH_LOG, H_LOG);
 
   var people = loadPeople_();
@@ -1024,12 +1210,13 @@ function setup() {
     var owner = {
       row: row, ci: row - 2, id: newId_("p"), name: "Артем", role: "owner",
       seeAll: true, editAll: true, archive: true, addMgr: true,
-      tg: "", summary: false, active: true, created: nowStr_(), by: ""
+      tg: "", summary: false, active: true, created: nowStr_(), by: "", sec: "kr"
     };
     savePerson_(owner);
     props.setProperty("K_" + owner.id, newKey_());
     log_("система", "создан владелец", owner.name, "", "", "");
   }
+  migrate_();
   if (!props.getProperty("SUMMARY_TIME")) props.setProperty("SUMMARY_TIME", "09:00");
   installTriggers_();
 

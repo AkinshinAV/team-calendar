@@ -272,7 +272,7 @@ t("ссылка владельца строится из адреса /exec и �
   env.ctx.showOwnerLink();
   assert.ok(env.dialogs.length === 1);
   assert.ok(env.dialogs[0].html.includes("k=" + ownerKey));
-  assert.ok(env.dialogs[0].html.includes("u=https%3A%2F%2Fscript.google.com%2Fmacros%2Fs%2FAKfycbwS0zSnfUKkOf8BouDyzXjPOXOa9LvBxiiwHcA3XH6bXiWvlGsB8dSPb2lX2zyAr0uTUQ%2Fexec"));
+  assert.ok(env.dialogs[0].html.includes("u=https%3A%2F%2Fscript.google.com%2Fmacros%2Fs%2FAKfycbxUPEkQUDHtqhJRA1rKG-iNW5QRpW_QkcW5DpzyZ6e6G-sR8z2R4A6J515fSr5mEzgAyw%2Fexec"));
 });
 t("повторный setup не создаёт второго владельца и не стирает данные", () => {
   const before = env.ctx.loadPeople_().length;
@@ -281,6 +281,203 @@ t("повторный setup не создаёт второго владельц�
   assert.equal(env.ctx.loadPeople_().length, before);
   assert.equal(sync(ownerKey).ok, true);
 });
+console.log("Секции: Кухни и Ремонт");
+{
+  const e2 = createEnv({ now: "2026-12-02T09:00:00Z" });
+  const o2 = e2.setup();
+  const call = (b) => e2.call(b);
+  const add2 = (key, name, role, extra = {}) => call({ action: "addPerson", key, name, role, ...extra });
+  const kk = add2(o2.ownerKey, "Кухня Иван", "manager");                 // секция по умолчанию = Кухни
+  const rr = add2(o2.ownerKey, "Ремонт Олег", "manager", { sec: "r" });
+  const rr2 = add2(o2.ownerKey, "Ремонт Вера", "manager", { sec: "r" });
+  const bb = add2(o2.ownerKey, "Обе Боря", "manager", { sec: "kr" });
+  const ra = add2(o2.ownerKey, "Админ Ремонт", "admin", { sec: "r" });
+  const ka = add2(o2.ownerKey, "Админ Кухни", "admin");
+  call({ action: "updatePerson", key: o2.ownerKey, id: ra.id, perms: { seeAll: true, archive: true, addMgr: true } });
+  call({ action: "updatePerson", key: o2.ownerKey, id: ka.id, perms: { seeAll: true } });
+  const K = { k: e2.keyOf(kk.id), r: e2.keyOf(rr.id), r2: e2.keyOf(rr2.id), b: e2.keyOf(bb.id), ra: e2.keyOf(ra.id), ka: e2.keyOf(ka.id) };
+  const sv = (key, sec, person, date, from, to, text = "дело", id) => call({ action: "save", key, sec, entry: { id, person, date, from, to, text } });
+  const sy = (key, sec) => call({ action: "sync", key, sec, from: Y, to: "2026-12-07" });
+  const names = (r) => r.people.map((x) => x.name).sort();
+
+  t("лист «Записи ремонт» и колонка «Секция» создаются сами", () => {
+    assert.ok(e2.sheets.find((x) => x.name === "Записи ремонт"));
+    const people = e2.sheets.find((x) => x.name === "Люди");
+    assert.equal(people.cells[0][12], "Секция");
+    assert.equal(people.cells[1][12], "Обе", "владелец");
+    assert.equal(people.cells[2][12], "Кухни", "по умолчанию Кухни");
+  });
+  t("менеджер ремонта видит только ремонт, кухню не видит", () => {
+    let r = sy(K.r, "r");
+    assert.equal(r.sec, "r");
+    assert.deepEqual(r.secs, [{ id: "r", name: "Ремонт" }]);
+    assert.deepEqual(names(r), ["Ремонт Олег"]);
+    r = sy(K.r, "k");                       // просит кухню — получает свою секцию, кухонных людей нет
+    assert.equal(r.sec, "r");
+    assert.ok(!names(r).includes("Кухня Иван"));
+    assert.equal(sy(K.r).sec, "r", "без sec — своя секция");
+  });
+  t("менеджер кухни не видит ремонт; без sec (старый сайт) — кухня", () => {
+    const r = sy(K.k, "r");
+    assert.equal(r.sec, "k");
+    assert.deepEqual(r.secs, [{ id: "k", name: "Кухни" }]);
+    assert.ok(!names(r).includes("Ремонт Олег"));
+    assert.equal(sy(K.k).sec, "k");
+  });
+  t("менеджер НЕ пишет и НЕ удаляет в чужой секции", () => {
+    assert.equal(sv(K.r, "k", rr.id, T, "09:00", "10:00").error, "no_rights");
+    assert.equal(sv(K.k, "r", kk.id, T, "09:00", "10:00").error, "no_rights");
+    const e = sv(K.r, "r", rr.id, T, "09:00", "10:00", "замер ремонт").entry;
+    assert.ok(e);
+    assert.equal(call({ action: "remove", key: K.k, sec: "r", id: e.id }).error, "no_rights");
+    assert.equal(call({ action: "remove", key: K.r, sec: "k", id: e.id }).error, "no_rights");
+    assert.equal(call({ action: "remove", key: o2.ownerKey, sec: "k", id: e.id }).error, "not_found", "запись есть только в ремонте");
+  });
+  t("менеджер ремонта: себе на сегодня и вперёд можно, в прошлое нельзя, за коллегу нельзя", () => {
+    assert.equal(sv(K.r, "r", rr.id, TOM, "10:00", "11:00").ok, true);
+    assert.equal(sv(K.r, "r", rr.id, Y, "10:00", "11:00").error, "no_rights");
+    assert.equal(sv(K.r, "r", rr2.id, T, "12:00", "13:00").error, "no_rights");
+    assert.equal(sv(K.r, "r", kk.id, T, "12:00", "13:00").error, "bad_person", "человек из кухни в ремонте недоступен");
+  });
+  t("менеджер ремонта не может перенести свою запись в прошлое", () => {
+    const e = sv(K.r, "r", rr.id, T, "17:00", "18:00").entry;
+    assert.equal(sv(K.r, "r", rr.id, Y, "17:00", "18:00", "x", e.id).error, "no_rights");
+  });
+  t("записи секций лежат отдельно: кухня не видит записи ремонта и наоборот", () => {
+    sv(K.k, "k", kk.id, T, "09:00", "10:00", "кухонное");
+    const rk = sy(o2.ownerKey, "k"), rrr = sy(o2.ownerKey, "r");
+    assert.ok(rk.entries.every((x) => x.c !== "замер ремонт"));
+    assert.ok(rrr.entries.some((x) => x.c === "замер ремонт"));
+    assert.ok(rrr.entries.every((x) => x.c !== "кухонное"));
+    const rows = e2.sheets.find((x) => x.name === "Записи ремонт").cells.slice(1).filter((x) => x && x[0]);
+    assert.ok(rows.length >= 2 && rows.every((x) => x[1] !== kk.id));
+  });
+  t("владелец видит обе секции и людей каждой; в каждой — только её людей", () => {
+    const rk = sy(o2.ownerKey, "k"), rr_ = sy(o2.ownerKey, "r");
+    assert.deepEqual(rk.secs.map((x) => x.id), ["k", "r"]);
+    assert.equal(rk.sec, "k");
+    assert.equal(rr_.sec, "r");
+    assert.ok(names(rk).includes("Кухня Иван") && names(rk).includes("Обе Боря") && !names(rk).includes("Ремонт Олег"));
+    assert.ok(names(rr_).includes("Ремонт Олег") && names(rr_).includes("Обе Боря") && !names(rr_).includes("Кухня Иван"));
+    assert.equal(call({ action: "sync", key: o2.ownerKey }).sec, "k", "без sec — кухня (обратная совместимость)");
+  });
+  t("владелец правит любого в любой секции, включая прошлое", () => {
+    assert.equal(sv(o2.ownerKey, "r", rr2.id, Y, "10:00", "11:00", "правка владельца").ok, true);
+    assert.equal(sv(o2.ownerKey, "k", kk.id, Y, "10:00", "11:00", "правка владельца").ok, true);
+    assert.equal(sv(o2.ownerKey, "k", rr2.id, T, "10:00", "11:00").error, "bad_person");
+  });
+  t("человек в «Обе» ведёт отдельные записи в каждой секции", () => {
+    assert.equal(sv(K.b, "k", bb.id, T, "09:00", "10:00", "кухня").ok, true);
+    assert.equal(sv(K.b, "r", bb.id, T, "09:00", "10:00", "ремонт").ok, true, "то же время в другой секции не конфликтует");
+    assert.equal(sv(K.b, "r", bb.id, T, "09:30", "10:30").error, "overlap");
+    const a = sy(K.b, "k"), b = sy(K.b, "r");
+    assert.deepEqual(a.secs.map((x) => x.id), ["k", "r"]);
+    assert.deepEqual(a.entries.filter((x) => x.p === bb.id).map((x) => x.c), ["кухня"]);
+    assert.deepEqual(b.entries.filter((x) => x.p === bb.id).map((x) => x.c), ["ремонт"]);
+    assert.deepEqual(names(a), ["Обе Боря"], "менеджер видит только себя");
+  });
+  t("админ ремонта видит людей ремонта, но не кухни", () => {
+    const r = sy(K.ra, "r");
+    assert.ok(names(r).includes("Ремонт Олег") && names(r).includes("Обе Боря"));
+    assert.ok(!names(r).includes("Кухня Иван"));
+    const k2 = sy(K.ra, "k");
+    assert.equal(k2.sec, "r");
+    assert.ok(!names(k2).includes("Кухня Иван"));
+    assert.equal(sv(K.ra, "k", kk.id, T, "14:00", "15:00").error, "no_rights");
+    assert.equal(sv(K.ra, "r", rr.id, T, "14:00", "15:00").error, "no_rights", "без «редактирует всех» чужое не правит");
+  });
+  t("админ кухни не видит ремонт", () => {
+    const r = sy(K.ka, "r");
+    assert.equal(r.sec, "k");
+    assert.ok(!names(r).includes("Ремонт Олег"));
+    assert.ok(r.entries.every((x) => x.c !== "замер ремонт"));
+  });
+  t("менеджера в секцию добавляет админ ремонта только в свою секцию", () => {
+    const ok = call({ action: "addPerson", key: K.ra, sec: "r", name: "Новый ремонт", role: "manager" });
+    assert.equal(ok.ok, true);
+    assert.equal(sy(K.ra, "r").manage.find((x) => x.id === ok.id).sec, "r");
+    assert.equal(call({ action: "addPerson", key: K.ra, sec: "k", name: "Хак", role: "manager" }).error, "no_rights");
+    assert.equal(call({ action: "addPerson", key: K.ra, sec: "kr", name: "Хак", role: "manager" }).error, "no_rights");
+    const dflt = call({ action: "addPerson", key: K.ra, name: "Без секции", role: "manager" });
+    assert.equal(sy(o2.ownerKey, "r").manage.find((x) => x.id === dflt.id).sec, "r", "по умолчанию — секция админа");
+  });
+  t("секцию человека меняет только владелец; мусор отклоняется", () => {
+    assert.equal(call({ action: "updatePerson", key: K.ra, id: rr.id, sec: "k" }).error, "no_rights");
+    assert.equal(call({ action: "updatePerson", key: o2.ownerKey, id: rr2.id, sec: "zzz" }).error, "bad_section");
+    assert.equal(call({ action: "updatePerson", key: o2.ownerKey, id: rr2.id, sec: "k" }).ok, true);
+    assert.equal(sy(K.r2, "k").sec, "k", "теперь он в кухне");
+    assert.ok(!sy(K.r, "r").people.some((x) => x.id === rr2.id));
+    call({ action: "updatePerson", key: o2.ownerKey, id: rr2.id, sec: "r" });
+    assert.equal(sy(K.r2, "r").sec, "r");
+    assert.equal(sy(o2.ownerKey, "r").manage.find((x) => x.id === rr2.id).sec, "r");
+    assert.equal(call({ action: "updatePerson", key: o2.ownerKey, id: o2.ownerId, sec: "k" }).ok, true);
+    assert.deepEqual(sy(o2.ownerKey).secs.map((x) => x.id), ["k", "r"], "владелец всегда в обеих");
+  });
+  t("журнал помечает секцию; админ ремонта не видит строки кухни", () => {
+    const own = call({ action: "journal", key: o2.ownerKey, limit: 400 }).rows;
+    assert.ok(own.some((x) => x.sec === "Ремонт" && x.act === "добавил запись"));
+    assert.ok(own.some((x) => x.sec === "Кухни" && x.act === "добавил запись"));
+    const adm = call({ action: "journal", key: K.ra, limit: 400 }).rows;
+    assert.ok(adm.some((x) => x.sec === "Ремонт"));
+    assert.ok(adm.every((x) => x.sec !== "Кухни"));
+  });
+  t("сводка: две секции с заголовками, получатель видит только свои секции", () => {
+    call({ action: "updatePerson", key: o2.ownerKey, id: o2.ownerId, telegram: "owner_art", summary: true });
+    call({ action: "updatePerson", key: o2.ownerKey, id: ra.id, telegram: "repair_admin", summary: true });
+    call({ action: "updatePerson", key: o2.ownerKey, id: ka.id, telegram: "kitchen_admin", summary: true });
+    e2.tg.updates.push({ update_id: 900, message: { chat: { id: 1, type: "private" }, from: { username: "owner_art" }, text: "/start" } });
+    e2.tg.updates.push({ update_id: 901, message: { chat: { id: 2, type: "private" }, from: { username: "repair_admin" }, text: "/start" } });
+    e2.tg.updates.push({ update_id: 902, message: { chat: { id: 3, type: "private" }, from: { username: "kitchen_admin" }, text: "/start" } });
+    e2.tg.sent.length = 0;
+    e2.setNow("2026-12-02T07:30:00Z");
+    const r = call({ action: "sendSummaryNow", key: o2.ownerKey });
+    assert.equal(r.sent, 3);
+    const text = (chat) => e2.tg.sent.filter((m) => m.chat_id === chat).map((m) => m.text).join("\n");
+    const own = text("1"), rep = text("2"), kit = text("3");
+    assert.match(own, /КУХНИ[\s\S]*Кухня Иван[\s\S]*РЕМОНТ[\s\S]*Ремонт Олег/);
+    assert.match(own, /09:00–10:00 замер ремонт/);
+    assert.ok(!/РЕМОНТ[\s\S]*Кухня Иван/.test(own), "кухонные люди не попадают под РЕМОНТ");
+    assert.ok(/Ремонт Олег/.test(rep) && !/Кухня Иван/.test(rep), "админу ремонта — только ремонт");
+    assert.ok(!/КУХНИ|РЕМОНТ/.test(rep), "одна секция — без заголовков, как раньше");
+    assert.ok(/Кухня Иван/.test(kit) && !/Ремонт Олег/.test(kit));
+    e2.setNow("2026-12-02T09:00:00Z");
+  });
+  t("обратная совместимость: старая таблица (12 колонок, нет листа ремонта) мигрирует сама", () => {
+    const e3 = createEnv({ now: "2026-12-02T09:00:00Z" });
+    const o3 = e3.setup();
+    const m = e3.call({ action: "addPerson", key: o3.ownerKey, name: "Старый менеджер", role: "manager" });
+    const people = e3.sheets.find((x) => x.name === "Люди");
+    people.cells.forEach((row) => { if (row) row.length = 12; });          // как в старой таблице
+    people.maxCols = 12;
+    e3.sheets.splice(e3.sheets.findIndex((x) => x.name === "Записи ремонт"), 1);
+    e3.sheets.find((x) => x.name === "Журнал").cells.forEach((row) => { if (row) row.length = 7; });
+    delete e3.props.SEC_V;
+    const mk = e3.keyOf(m.id);
+    const r = e3.call({ action: "sync", key: mk });
+    assert.equal(r.ok, true);
+    assert.equal(r.sec, "k");
+    assert.deepEqual(r.secs, [{ id: "k", name: "Кухни" }]);
+    assert.ok(e3.sheets.find((x) => x.name === "Записи ремонт"), "лист создан");
+    assert.equal(people.cells[0][12], "Секция");
+    assert.equal(people.cells[1][12], "Обе");
+    assert.equal(people.cells[2][12], "Кухни");
+    assert.equal(e3.call({ action: "save", key: mk, entry: { person: m.id, date: T, from: "09:00", to: "10:00", text: "по-старому" } }).ok, true, "запрос без sec = кухня");
+    assert.deepEqual(e3.warnings, []);
+  });
+  t("лист ремонта пересоздаётся при первой записи, если его удалили", () => {
+    e2.sheets.splice(e2.sheets.findIndex((x) => x.name === "Записи ремонт"), 1);
+    assert.equal(sy(K.r, "r").ok, true);
+    assert.equal(sv(K.r, "r", rr.id, "2026-12-05", "10:00", "11:00", "после удаления листа").ok, true);
+    assert.ok(e2.sheets.find((x) => x.name === "Записи ремонт"));
+  });
+  t("ключи и токен не попали в листы секций", () => {
+    const all = JSON.stringify(e2.sheets.map((x) => x.cells));
+    for (const key of Object.values(K)) assert.ok(!all.includes(key));
+    assert.ok(!all.includes(e2.props.BOT_TOKEN));
+    assert.deepEqual(e2.warnings, []);
+  });
+}
+
 t("в коде Code.gs нет символов | и &", () => {
   const src = require("node:fs").readFileSync(new URL("../Code.gs", import.meta.url), "utf8");
   assert.equal(/[|&]/.test(src), false);

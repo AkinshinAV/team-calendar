@@ -12,8 +12,8 @@ const env = createEnv({ now: "2026-12-02T09:40:00Z" }); // 12:40 по Москв
 env.execUrl = "http://localhost:" + port + "/exec";
 const { ownerKey } = env.setup();
 
-const mk = (name, role, perms) => {
-  const r = env.call({ action: "addPerson", key: ownerKey, name, role });
+const mk = (name, role, perms, sec) => {
+  const r = env.call({ action: "addPerson", key: ownerKey, name, role, sec });
   if (perms) env.call({ action: "updatePerson", key: ownerKey, id: r.id, perms });
   return { id: r.id, key: env.keyOf(r.id) };
 };
@@ -23,10 +23,13 @@ const ivan = mk("Иван Петров", "manager");
 const maria = mk("Мария", "manager");
 const sergey = mk("Сергей", "manager");
 const olga = mk("Ольга", "manager");
+const roman = mk("Роман Ремонтов", "manager", null, "r");
+const lena = mk("Елена Смирнова", "manager", null, "r");
+const boris = mk("Борис (кухни и ремонт)", "manager", null, "kr");
 const T = "2026-12-02";
 const d = (n) => { const x = new Date(Date.UTC(2026, 11, 2 + n)); return x.toISOString().slice(0, 10); };
-const add = (k, person, date, from, to, text) => {
-  const r = env.call({ action: "save", key: ownerKey, entry: { person, date, from, to, text } });
+const add = (k, person, date, from, to, text, sec) => {
+  const r = env.call({ action: "save", key: ownerKey, sec, entry: { person, date, from, to, text } });
   if (!r.ok) console.error("seed", r);
 };
 add(0, ivan.id, d(-1), "10:00", "12:00", "Замер, Ленина 5");
@@ -55,13 +58,24 @@ add(0, owner.id, T, "14:00", "16:30", "Смета Южнопортовая 26");
 add(0, owner.id, d(1), "10:00", "13:00", "Выезд на объект, Рязанский 80к3");
 add(0, owner.id, d(3), "12:00", "14:00", "Встреча с клиентом");
 add(0, owner.id, d(3), "16:00", "18:00", "КП по кухне");
+// секция «Ремонт»
+add(0, roman.id, d(-1), "09:00", "12:00", "Обмер, Ленинский 40", "r");
+add(0, roman.id, T, "09:00", "13:00", "Демонтаж, Рязанский 80к3", "r");
+add(0, roman.id, T, "15:00", "17:30", "Приёмка черновых работ", "r");
+add(0, roman.id, d(1), "10:00", "18:00", "Объект, Южнопортовая 26", "r");
+add(0, lena.id, T, "11:00", "12:00", "Закупка материалов", "r");
+add(0, lena.id, T, "14:00", "16:00", "Замер санузла", "r");
+add(0, lena.id, d(2), "09:00", "20:00", "Выходной", "r");
+add(0, boris.id, T, "10:00", "11:30", "Замер кухни", "k");
+add(0, boris.id, T, "13:00", "18:00", "Стяжка, Ленина 5", "r");
+add(0, owner.id, T, "12:00", "13:00", "Обход объектов", "r");
 // записи прошлых недель для архива
 add(0, ivan.id, d(-10), "10:00", "12:00", "Замер, старый");
 env.call({ action: "updatePerson", key: ownerKey, id: alex.id, telegram: "@alex_tg", summary: true });
 env.call({ action: "updatePerson", key: ownerKey, id: viewer.id, telegram: "dmitry_tg", summary: true });
 env.tg.updates.push({ update_id: 900, message: { chat: { id: 77, type: "private" }, from: { username: "alex_tg" }, text: "/start" } });
 env.call({ action: "tgRefresh", key: ownerKey });
-const keys = { owner: ownerKey, alex: alex.key, viewer: viewer.key, ivan: ivan.key, maria: maria.key, sergey: sergey.key, olga: olga.key };
+const keys = { roman: roman.key, lena: lena.key, boris: boris.key, owner: ownerKey, alex: alex.key, viewer: viewer.key, ivan: ivan.key, maria: maria.key, sergey: sergey.key, olga: olga.key };
 fs.mkdirSync("/tmp/tc-test", { recursive: true });
 fs.writeFileSync("/tmp/tc-test/keys.json", JSON.stringify(keys));
 
@@ -72,7 +86,12 @@ http.createServer(async (req, res) => {
     const body = Buffer.concat(chunks).toString("utf8");
     const out = env.ctx.doPost({ postData: { contents: body } });
     res.writeHead(200, { "Content-Type": "text/plain;charset=utf-8", "Access-Control-Allow-Origin": "*" });
-    return res.end(out.getContent());
+    let text = out.getContent();
+    if (process.env.OLD_SERVER) { // имитация старого Code.gs без секций: поля sec/secs не приходят
+      const o = JSON.parse(text); delete o.sec; delete o.secs; if (o.manage) o.manage.forEach((m) => delete m.sec);
+      text = JSON.stringify(o);
+    }
+    return res.end(text);
   }
   let p = req.url.split("?")[0].split("#")[0];
   if (p === "/") p = "/index.html";

@@ -58,6 +58,7 @@
     bad_telegram: "Telegram-username: 4–32 символа, латиница, цифры и _",
     bad_person: "Человек не найден",
     bad_role: "Неверная роль",
+    bad_section: "Неверная секция",
     not_found: "Запись не найдена, обновите страницу",
     no_token: "Токен бота ещё не указан в таблице",
     tg_error: "Telegram не ответил, попробуйте позже",
@@ -67,7 +68,7 @@
   const errText = (code) => ERR[code] || "Ошибка: " + code;
 
   /* ---------- состояние ---------- */
-  const LS_CFG = "tc-cfg", LS_CACHE = "tc-cache", LS_PERSON = "tc-person", LS_HINT = "tc-hint-off";
+  const LS_CFG = "tc-cfg", LS_CACHE = "tc-cache", LS_PERSON = "tc-person", LS_HINT = "tc-hint-off", LS_SEC = "tc-sec";
   let cfg = null;
   let data = null;
   let fetchedAt = 0;
@@ -75,6 +76,12 @@
   let syncing = false, syncQueued = false;
   let openedViaLink = false;
   let lastSig = "";
+  let sec = null;            // текущая секция: "k" (Кухни) или "r" (Ремонт); null — старый сервер без секций
+  const secCache = {};       // последние ответы по секциям, чтобы переключение было мгновенным
+  try { sec = localStorage.getItem(LS_SEC) || null; } catch (e) {}
+  const hasSecs = () => !!(data && data.secs && data.secs.length);
+  const multiSec = () => !!(data && data.secs && data.secs.length > 1);
+  const secName = (id) => { const s = data && data.secs && data.secs.find((x) => x.id === id); return s ? s.name : (id === "r" ? "Ремонт" : "Кухни"); };
 
   const todayStr = () => (data ? data.today : new Date().toISOString().slice(0, 10));
   const me = () => data && data.me;
@@ -104,7 +111,7 @@
       const res = await fetch(cfg.url, {
         method: "POST", mode: "cors", redirect: "follow", signal: ctrl.signal,
         headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify(Object.assign({ key: cfg.key }, payload))
+        body: JSON.stringify(Object.assign({ key: cfg.key, sec: sec || undefined }, payload))
       });
       const text = await res.text();
       try { return JSON.parse(text); } catch (e) { return { ok: false, error: "bad_response" }; }
@@ -138,8 +145,10 @@
     if (syncing) { syncQueued = true; return; }
     if (!navigator.onLine) { setStatus("err", "Офлайн"); return; }
     syncing = true;
+    const asked = sec;
     const res = await post({ action: "sync", from: view.start || undefined, to: view.start ? addDays(view.start, 6) : undefined });
     syncing = false;
+    if (res.ok && asked !== sec) { syncNow(); return; }   // пока ждали ответ, переключили секцию — ответ устарел
     if (!res.ok) {
       if (res.error === "forbidden") { showForbidden(); return; }
       if (!data && res.error === "bad_response") { stopPolling(); showConnect("Сервер календаря по этой ссылке не отвечает — похоже, в ссылке неверный адрес скрипта. Попроси у владельца актуальную ссылку и вставь её."); return; }
@@ -154,9 +163,13 @@
   function applyData(res) {
     const first = !data;
     data = res; fetchedAt = Date.now();
+    if (res.sec) {
+      sec = res.sec; secCache[res.sec] = { res, at: fetchedAt };
+      try { localStorage.setItem(LS_SEC, res.sec); } catch (e) {}
+    }
     try { localStorage.setItem(LS_CACHE, JSON.stringify(res)); } catch (e) {}
     if (first) initView();
-    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings]);
+    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs]);
     if (sig === lastSig) return;
     lastSig = sig;
     renderAll();
@@ -195,7 +208,40 @@
   function renderAll() {
     if (!data) return;
     $("#top").hidden = false; $("#boardWrap").hidden = false; $("#connect").hidden = true;
-    renderTop(); renderBoard(); renderHints(); renderFab();
+    renderTop(); renderSections(); renderBoard(); renderHints(); renderFab();
+  }
+
+  /* ---------- секции: Кухни / Ремонт ---------- */
+  function renderSections() {
+    const seg = $("#secSeg"), title = $("#appTitle");
+    const multi = multiSec();
+    seg.hidden = !multi;
+    $("#top").classList.toggle("has-seg", multi);
+    // одна секция, и это не кухня: подписываем, где мы; иначе заголовок прежний
+    title.textContent = hasSecs() && !multi && data.sec === "r" ? "Занятость ремонта" : "Занятость";
+    if (!multi) { seg.replaceChildren(); return; }
+    seg.replaceChildren(...data.secs.map((s) => el("button", {
+      type: "button", role: "tab", "aria-selected": s.id === data.sec ? "true" : "false", "data-sec": s.id,
+      onclick: () => setSec(s.id)
+    }, s.name)));
+  }
+
+  function setSec(id) {
+    if (!multiSec() || id === sec) return;
+    sec = id;
+    try { localStorage.setItem(LS_SEC, id); } catch (e) {}
+    view.person = "self";
+    try { localStorage.setItem(LS_PERSON, "self"); } catch (e) {}
+    const c = secCache[id];
+    if (c) { data = c.res; fetchedAt = c.at; }
+    else {
+      const m = data.people.find((p) => p.id === data.me.id);
+      data = Object.assign({}, data, { sec: id, entries: [], people: m ? [m] : [] });
+    }
+    lastSig = "";
+    view.date = todayStr(); view.start = addDays(todayStr(), -1);
+    renderAll();
+    syncNow();
   }
 
   function dayCaption(d) {
@@ -558,6 +604,12 @@
 
   /* ---------- меню ---------- */
   const ROLE_TEXT = { owner: "владелец", admin: "админ", manager: "менеджер" };
+  const SEC_TEXT = { k: "Кухни", r: "Ремонт", kr: "Кухни и ремонт" };
+  function secField(value) {
+    const s = el("select", { "aria-label": "Секция" }, el("option", { value: "k", text: "Кухни" }), el("option", { value: "r", text: "Ремонт" }), el("option", { value: "kr", text: "Обе секции" }));
+    s.value = value || "k";
+    return s;
+  }
   function menuItem(list, label, sub, fn) {
     list.append(el("button", { class: "li", type: "button", onclick: fn },
       el("div", { class: "main" }, el("b", { text: label }), sub ? el("span", { text: sub }) : null), el("span", { class: "arrow", text: "›" })));
@@ -607,7 +659,7 @@
         body.append(el("button", { class: "btn primary", style: "width:100%;margin-bottom:12px", type: "button", onclick: openAddPerson }, m.perms.owner ? "＋ Добавить человека" : "＋ Добавить менеджера"));
         const list = el("div", { class: "list" });
         data.manage.forEach((p) => {
-          const sub = ROLE_TEXT[p.role] + (m.perms.owner && p.role !== "manager" ? " · " + tgText(p) : "");
+          const sub = ROLE_TEXT[p.role] + (multiSec() && p.sec ? " · " + SEC_TEXT[p.sec] : "") + (m.perms.owner && p.role !== "manager" ? " · " + tgText(p) : "");
           list.append(el("button", { class: "li", type: "button", onclick: () => (m.perms.owner ? openPerson(p.id) : openManagerLink(p)) },
             el("i", { class: "dotc", style: "background:" + colorOf(p.ci) }),
             el("div", { class: "main" }, el("b", { text: p.name + (p.id === m.id ? " (я)" : "") }), el("span", { text: sub })),
@@ -632,14 +684,16 @@
       const name = el("input", { type: "text", maxlength: "40", placeholder: "Имя, как будет видно в календаре", autocomplete: "off" });
       const role = el("select", {}, el("option", { value: "manager", text: "Менеджер: видит и меняет только себя" }), el("option", { value: "admin", text: "Админ: права задаются галочками" }));
       const tg = el("input", { type: "text", placeholder: "@username (для сводки, можно позже)", autocomplete: "off", autocapitalize: "off" });
+      const secSel = secField(data.sec);
       const err = el("div", { class: "err" });
       body.append(el("div", { class: "field" }, el("label", { text: "Имя" }), name));
+      if (m.perms.owner && multiSec()) body.append(el("div", { class: "field" }, el("label", { text: "Секция" }), secSel));
       if (m.perms.owner) body.append(el("div", { class: "field" }, el("label", { text: "Роль" }), role), el("div", { class: "field" }, el("label", { text: "Telegram" }), tg));
       body.append(err);
       const btn = el("button", { class: "btn primary", style: "width:100%", type: "button" }, "Создать и получить ссылку");
       btn.addEventListener("click", async () => {
         btn.disabled = true; err.textContent = "";
-        const res = await post({ action: "addPerson", name: name.value, role: m.perms.owner ? role.value : "manager", telegram: tg.value });
+        const res = await post({ action: "addPerson", name: name.value, role: m.perms.owner ? role.value : "manager", telegram: tg.value, sec: m.perms.owner && multiSec() ? secSel.value : (data.sec || undefined) });
         btn.disabled = false;
         if (!res.ok) { err.textContent = errText(res.error); return; }
         syncNow();
@@ -666,6 +720,7 @@
       const permBox = el("div", { class: "field" }, el("label", { text: "Права" }),
         chk(perms.seeAll, "Видит всех"), chk(perms.editAll, "Редактирует всех (и прошлые дни)"),
         chk(perms.archive, "Видит архив и журнал изменений"), chk(perms.addMgr, "Может добавлять менеджеров"));
+      const secSel = secField(p0.sec);
       const tg = el("input", { type: "text", placeholder: "@username", value: p0.tg ? "@" + p0.tg : "", autocomplete: "off", autocapitalize: "off" });
       const summary = el("input", { type: "checkbox" }); summary.checked = !!p0.summary;
       const tgBox = el("div", { class: "field" }, el("label", { text: "Telegram для сводки" }), tg,
@@ -678,6 +733,7 @@
       role.addEventListener("change", syncVis);
       body.append(el("div", { class: "field" }, el("label", { text: "Имя" }), name));
       if (p0.role !== "owner") body.append(el("div", { class: "field" }, el("label", { text: "Роль" }), role));
+      if (p0.role !== "owner" && multiSec()) body.append(el("div", { class: "field" }, el("label", { text: "Секция" }), secSel));
       const err = el("div", { class: "err" });
       body.append(permBox, tgBox, err);
       syncVis();
@@ -687,6 +743,7 @@
         const payload = { action: "updatePerson", id, name: name.value };
         if (p0.role !== "owner") {
           payload.role = role.value;
+          if (multiSec()) payload.sec = secSel.value;
           payload.perms = { seeAll: perms.seeAll.checked, editAll: perms.editAll.checked, archive: perms.archive.checked, addMgr: perms.addMgr.checked };
         }
         if (!tgBox.hidden) { payload.telegram = tg.value; payload.summary = summary.checked; }
@@ -731,7 +788,7 @@
         res.rows.forEach((r) => {
           const when = r.t.slice(8, 10) + "." + r.t.slice(5, 7) + " " + r.t.slice(11, 16);
           const row = el("div", { class: "log-row" }, el("div", { class: "lt", text: when }),
-            el("div", { class: "lw", text: r.who + " · " + r.act + (r.whom ? " · " + r.whom : "") }));
+            el("div", { class: "lw", text: r.who + " · " + r.act + (r.whom ? " · " + r.whom : "") + (multiSec() && r.sec ? " · " + r.sec : "") }));
           if (r.was || r.now) {
             const v = el("div", { class: "lv" });
             if (r.d) v.append(r.d.slice(8, 10) + "." + r.d.slice(5, 7) + ": ");
@@ -814,7 +871,7 @@
     if (!data) {
       try {
         const c = JSON.parse(localStorage.getItem(LS_CACHE));
-        if (c && c.me && c.people) { data = c; fetchedAt = Date.now(); initView(); renderAll(); }
+        if (c && c.me && c.people) { data = c; fetchedAt = Date.now(); if (c.sec) sec = c.sec; initView(); renderAll(); }
       } catch (e) {}
     }
     syncNow(); startPolling();
