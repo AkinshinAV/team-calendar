@@ -30,14 +30,18 @@ function createEnv(opts = {}) {
     alerts: [],
     dialogs: [],
     warnings: [],
-    logs: []
+    logs: [],
+    books: {},
+    cache: {},
+    externalWrites: []
   };
 
   function makeSheet(name) {
-    const sh = { name, cells: [], formats: {}, max: 1000, maxCols: 26, frozen: 0 };
+    const sh = { name, cells: [], formats: {}, bgs: {}, max: 1000, maxCols: 26, frozen: 0, external: false };
+    const mark = (what) => { if (sh.external) env.externalWrites.push(sh.name + " " + what); };
     sh.api = {
       getName: () => sh.name,
-      setName: (n) => { sh.name = n; },
+      setName: (n) => { mark("setName"); sh.name = n; },
       getLastRow: () => {
         let last = 0;
         sh.cells.forEach((row, i) => { if (row && row.some((v) => v !== "" && v !== undefined)) last = i + 1; });
@@ -45,9 +49,9 @@ function createEnv(opts = {}) {
       },
       getMaxRows: () => sh.max,
       getMaxColumns: () => sh.maxCols,
-      insertColumnsAfter: (after, n) => { sh.maxCols += n; },
-      insertRowsAfter: (after, n) => { sh.max += n; },
-      setFrozenRows: (n) => { sh.frozen = n; },
+      insertColumnsAfter: (after, n) => { mark("insertColumns"); sh.maxCols += n; },
+      insertRowsAfter: (after, n) => { mark("insertRows"); sh.max += n; },
+      setFrozenRows: (n) => { mark("freeze"); sh.frozen = n; },
       getRange: (r, c, nr = 1, nc = 1) => {
         if (r > sh.max) throw new Error("Координаты диапазона вне размеров листа.");
         if (r + nr - 1 > sh.max) throw new Error("Координаты диапазона вне размеров листа.");
@@ -65,7 +69,30 @@ function createEnv(opts = {}) {
             }
             return out;
           },
+          getDisplayValues: () => {
+            const out = [];
+            for (let i = 0; i < nr; i++) {
+              const row = [];
+              for (let j = 0; j < nc; j++) {
+                const v = (sh.cells[r - 1 + i] || [])[c - 1 + j];
+                row.push(v === undefined || v === null ? "" : String(v));
+              }
+              out.push(row);
+            }
+            return out;
+          },
+          getBackgrounds: () => {
+            const out = [];
+            for (let i = 0; i < nr; i++) {
+              const row = [];
+              for (let j = 0; j < nc; j++) row.push(sh.bgs[(r + i) + ":" + (c + j)] || "#ffffff");
+              out.push(row);
+            }
+            return out;
+          },
+          setBackgrounds: () => { mark("setBackgrounds"); },
           setValues: (vals) => {
+            mark("setValues");
             for (let i = 0; i < nr; i++) {
               sh.cells[r - 1 + i] = sh.cells[r - 1 + i] || [];
               for (let j = 0; j < nc; j++) {
@@ -82,14 +109,31 @@ function createEnv(opts = {}) {
             }
           },
           setNumberFormat: (f) => {
+            mark("setNumberFormat");
             for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) sh.formats[(r + i) + ":" + (c + j)] = f;
           },
-          setFontWeight: () => {}
+          setFontWeight: () => { mark("setFontWeight"); }
         };
         return range;
       }
     };
     return sh;
+  }
+
+  function makeBook(id) {
+    const sheets = [];
+    return {
+      getId: () => id,
+      getSheets: () => sheets.map((s) => s.api),
+      getSheetByName: (n) => { const s = sheets.find((x) => x.name === n); return s ? s.api : null; },
+      insertSheet: (n) => {
+        const s = makeSheet(n);
+        s.external = true;
+        sheets.push(s);
+        return s.api;
+      },
+      _sheets: sheets
+    };
   }
 
   const ssApi = {
@@ -153,8 +197,27 @@ function createEnv(opts = {}) {
     HtmlService: { createHtmlOutput: (html) => { const o = { html, setWidth() { return o; }, setHeight() { return o; } }; return o; } },
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ssApi,
-      openById: () => ssApi,
+      openById: (id) => {
+        if (id === ssApi.getId()) return ssApi;
+        if (!env.books[id]) env.books[id] = makeBook(id);
+        return env.books[id];
+      },
       getUi: () => ui
+    },
+    CacheService: {
+      getScriptCache: () => ({
+        get: (k) => {
+          const hit = env.cache[k];
+          if (!hit) return null;
+          if (hit.exp < Date.now()) { delete env.cache[k]; return null; }
+          return hit.v;
+        },
+        put: (k, v, sec) => {
+          const ttl = Number(sec) > 0 ? Number(sec) : 120;
+          env.cache[k] = { v: String(v), exp: Date.now() + ttl * 1000 };
+        },
+        remove: (k) => { delete env.cache[k]; }
+      })
     },
     UrlFetchApp: {
       fetch: (url, o) => {
@@ -190,6 +253,29 @@ function createEnv(opts = {}) {
   sandbox.now_ = () => new Date(env.now);
 
   env.ctx = sandbox;
+  env.makeSheet = makeSheet;
+  env.book = (id) => {
+    if (!env.books[id]) env.books[id] = makeBook(id);
+    return env.books[id];
+  };
+  env.externalSheet = (id, name) => {
+    const book = env.book(id);
+    let sh = book._sheets.find((s) => s.name === name);
+    if (!sh) {
+      sh = makeSheet(name);
+      sh.external = true;
+      sh.maxCols = 42;
+      sh.max = 200;
+      book._sheets.push(sh);
+    }
+    return sh;
+  };
+  env.putExt = (id, name, r, c, value, bg) => {
+    const sh = env.externalSheet(id, name);
+    sh.cells[r - 1] = sh.cells[r - 1] || [];
+    sh.cells[r - 1][c - 1] = value;
+    if (bg) sh.bgs[r + ":" + c] = bg;
+  };
   env.call = (body) => {
     const out = sandbox.doPost({ postData: { contents: JSON.stringify(body) } });
     return JSON.parse(out.getContent());
