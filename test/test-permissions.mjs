@@ -608,4 +608,166 @@ t("в коде Code.gs нет символов | и &", () => {
   assert.equal(/[|&]/.test(src), false);
 });
 
+console.log("Слоты КЦ и выходной из графика МПП");
+{
+  const SLOTS = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
+  const MPP = "1arVDKSLOOOGEqwAWZBqp1YjRY5iB_wK3kzcMDLvqb4k";
+  const e = createEnv({ now: "2026-12-02T09:00:00Z" });
+  const { ownerKey } = e.setup();
+  const addP = (name, role, extra = {}) => e.call({ action: "addPerson", key: ownerKey, name, role, ...extra });
+  const alex = addP("Алексей", "admin");
+  e.call({ action: "updatePerson", key: ownerKey, id: alex.id, perms: { seeAll: true } });
+  const german = addP("Герман", "manager");
+  const germanR = addP("Герман", "manager", { sec: "r" });
+  const petr = addP("Пётр", "manager");
+  const ivan = addP("Иван", "manager");
+  const semen = addP("Семен", "manager");
+  const bare = addP("Админ без обзора", "admin");
+  e.call({ action: "updatePerson", key: ownerKey, id: bare.id, perms: { seeAll: false, editAll: false, archive: false, addMgr: false } });
+  const ra = addP("Админ ремонта", "admin", { sec: "r" });
+  e.call({ action: "updatePerson", key: ownerKey, id: ra.id, perms: { seeAll: true } });
+  const Y = "#ffff00", O = "#ff9900", B = "#0000ff", P = "#ead1dc", C = "#00ffff";
+  const slotName = "Декабрь Слоты 2026";
+  e.putExt(SLOTS, slotName, 8, 1, "10:00-11:00", "#c9daf8");
+  e.putExt(SLOTS, slotName, 9, 1, "14:00-15:00", "#c9daf8");
+  e.putExt(SLOTS, slotName, 10, 1, "18:00-19:00", "#c9daf8");
+  const heads = [Y, Y, Y, Y, O, O, Y];
+  const grid = [
+    [[["", Y], ["", Y], ["", B]], [["", Y], ["", B], ["", B]], [["", Y], ["", Y], ["", B]]],
+    [[["", Y], ["11.00", C], ["", B]], [["", Y], ["", B], ["", B]], [["18.30", P], ["", Y], ["", B]]],
+    [[["11.30", P], ["", B], ["", B]], [["", Y], ["", B], ["", B]], [["", Y], ["", Y], ["", B]]],
+    [[["", B], ["", B], ["", B]], [["", Y], ["", B], ["", B]], [["", B], ["19.30", C], ["", B]]],
+    [[["", Y], ["", Y], ["", B]], [["13.00", P], ["", B], ["", B]], [["18.00", P], ["18.00", C], ["", B]]],
+    [[["", Y], ["11.00", C], ["", B]], [["", Y], ["", B], ["", B]], [["", Y], ["", Y], ["", B]]],
+    [[["", Y], ["", Y], ["", B]], [["", Y], ["", B], ["", B]], [["", Y], ["", Y], ["", B]]]
+  ];
+  // шапка дня — цвет в ячейке даты; белые клетки не красим, это «свободен»
+  for (let day = 1; day <= 7; day++) {
+    const col = 2 + (day - 1) * 3;
+    e.putExt(SLOTS, slotName, 6, col, String(day).padStart(2, "0") + ".12", heads[day - 1]);
+    for (let s = 0; s < 3; s++) {
+      for (let k = 0; k < 3; k++) {
+        const [text, bg] = grid[day - 1][s][k];
+        if (bg === Y) continue;
+        e.putExt(SLOTS, slotName, 8 + s, col + k, text, bg);
+      }
+    }
+  }
+  e.putExt(SLOTS, "Ноябрь Слоты 2026", 6, 2, "02.12", "#ff00ff");
+  e.putExt(SLOTS, "Ноябрь Слоты 2026", 8, 1, "10:00-11:00");
+  e.putExt(SLOTS, "Ноябрь Слоты 2026", 8, 2, "77.77", "#ff00ff");
+  const mpp = "График МПП декабрь";
+  e.putExt(MPP, mpp, 6, 2, "Имя сотрудника");
+  for (let d = 1; d <= 10; d++) e.putExt(MPP, mpp, 6, 2 + d, String(d));
+  e.putExt(MPP, mpp, 6, 13, "Всего дней");
+  e.putExt(MPP, mpp, 7, 2, "ПАА");
+  [1, 1, 1, 1, 0, 0, 1, 1, 1, 1].forEach((v, i) => e.putExt(MPP, mpp, 7, 3 + i, v));
+  e.putExt(MPP, mpp, 9, 2, "  Герман ");
+  [1, 1, 0, 1, 1, 1, 1, 1, 1, 1].forEach((v, i) => e.putExt(MPP, mpp, 9, 3 + i, String(v)));
+  e.putExt(MPP, mpp, 11, 2, "Пётр");
+  e.putExt(MPP, mpp, 11, 5, "В");
+  e.putExt(MPP, mpp, 11, 6, "");
+  e.putExt(MPP, mpp, 11, 7, 0);
+  e.putExt(MPP, mpp, 12, 2, "Семён");
+  e.putExt(MPP, mpp, 12, 3, "0");
+  e.putExt(MPP, "График МППТ декабрь", 6, 2, "Имя");
+  for (let d = 1; d <= 10; d++) e.putExt(MPP, "График МППТ декабрь", 6, 2 + d, String(d));
+  e.putExt(MPP, "График МППТ декабрь", 7, 2, "ПАА");
+  for (let d = 1; d <= 10; d++) e.putExt(MPP, "График МППТ декабрь", 7, 2 + d, "0");
+  const syncR = (key, extra = {}) => e.call({ action: "sync", key, from: "2026-12-01", to: "2026-12-08", ...extra });
+  const day = (r, ds) => r.slots.days.find((x) => x.d === ds);
+
+  t("владелец в кухнях видит слоты полоски дат и выходные по графику", () => {
+    const r = syncR(ownerKey);
+    assert.equal(r.ok, true);
+    assert.equal(r.slots.ok, true);
+    assert.deepEqual(r.slots.sheets, ["Декабрь Слоты 2026"]);
+    assert.equal(r.slots.at, "2026-12-02 12:00");
+    assert.equal(r.slots.days.length, 8);
+    assert.equal(day(r, "2026-12-05").bg, "#FF9900");
+    assert.equal(day(r, "2026-12-02").bg, "#FFFF00");
+    assert.deepEqual(day(r, "2026-12-02").rows[0][1], { k: "t", t: "11.00" });
+    assert.deepEqual(day(r, "2026-12-03").rows[0][0], { k: "l", t: "11.30" });
+    assert.deepEqual(day(r, "2026-12-01").rows[0][2], { k: "b" });
+    assert.equal(day(r, "2026-12-01").rows[0][0].k, "f");
+    assert.equal(day(r, "2026-12-08").miss, true);
+    assert.equal(JSON.stringify(r.slots).includes("77.77"), false);
+    assert.equal(JSON.stringify(r).includes(SLOTS), false);
+    assert.deepEqual(r.dayOff[alex.id], ["2026-12-05", "2026-12-06"]);
+    assert.deepEqual(r.dayOff[german.id], ["2026-12-03"]);
+    assert.equal(r.dayOff[germanR.id], undefined);
+    assert.deepEqual(r.dayOff[petr.id], ["2026-12-05"]);
+    assert.deepEqual(r.dayOff[semen.id], ["2026-12-01"]);
+    assert.equal(r.dayOff[ivan.id], undefined);
+    assert.equal(e.externalWrites.length, 0);
+  });
+  t("кэш слотов держит прошлый снимок, пока его не сбросить", () => {
+    e.putExt(SLOTS, slotName, 8, 6, "99.00", C);
+    const stale = syncR(ownerKey);
+    assert.equal(day(stale, "2026-12-02").rows[0][1].t, "11.00");
+    e.cache = {};
+    const fresh = syncR(ownerKey);
+    assert.equal(day(fresh, "2026-12-02").rows[0][1].t, "99.00");
+  });
+  t("менеджер, ремонт и админ без обзора слоты не получают так, как не должны", () => {
+    const m = syncR(e.keyOf(german.id));
+    assert.equal(m.slots, undefined);
+    assert.equal(m.dayOff, undefined);
+    const rep = syncR(ownerKey, { sec: "r" });
+    assert.equal(rep.sec, "r");
+    assert.equal(rep.slots, undefined);
+    assert.equal(rep.dayOff, undefined);
+    const b = syncR(e.keyOf(bare.id));
+    assert.equal(b.slots.ok, true);
+    assert.equal(b.dayOff, undefined);
+    const redirected = e.call({ action: "sync", key: e.keyOf(ra.id), sec: "k", from: "2026-12-01", to: "2026-12-07" });
+    assert.equal(redirected.sec, "r");
+    assert.equal(redirected.slots, undefined);
+  });
+  t("сводка в Telegram не считает выходным того, у кого в графике МПП ноль", () => {
+    const text = e.ctx.summaryText_(e.ctx.loadPeople_(), { k: e.ctx.loadEntries_("k"), r: [] }, "2026-12-03", ["k"]);
+    assert.match(text, /Герман — свободен весь день/);
+    assert.equal(/Герман — выходной/.test(text), false);
+  });
+  t("соответствие имён: свойство MPP_NAMES, затем лист «Соответствия МПП»", () => {
+    e.props.MPP_NAMES = JSON.stringify({ ПАА: "Пётр" });
+    let r = syncR(ownerKey);
+    assert.equal(r.dayOff[alex.id], undefined);
+    assert.deepEqual(r.dayOff[petr.id], ["2026-12-05", "2026-12-06"]);
+    e.ctx.ss_().insertSheet("Соответствия МПП");
+    const sh = e.sheets[e.sheets.length - 1];
+    sh.cells[0] = ["В графике", "В календаре"];
+    sh.cells[1] = ["ПАА", "Иван"];
+    r = syncR(ownerKey);
+    assert.deepEqual(r.dayOff[ivan.id], ["2026-12-05", "2026-12-06"]);
+    assert.deepEqual(r.dayOff[petr.id], ["2026-12-05"]);
+    assert.equal(r.dayOff[alex.id], undefined);
+  });
+  t("нет листа месяца — не «свободно»; сбой чтения не роняет sync", () => {
+    const r = e.call({ action: "sync", key: ownerKey, from: "2027-01-01", to: "2027-01-03" });
+    assert.equal(r.ok, true);
+    assert.equal(r.slots.ok, false);
+    assert.equal(r.slots.error, "no_sheet");
+    assert.deepEqual(r.slots.missing, ["Январь Слоты 2027"]);
+    assert.deepEqual(r.slots.days, []);
+    assert.deepEqual(r.dayOff, {});
+    const saved = e.call({
+      action: "save", key: ownerKey, withSync: true, from: "2026-12-01", to: "2026-12-07",
+      entry: { person: ivan.id, date: "2026-12-04", from: "10:00", to: "11:00", text: "дело" }
+    });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.slots.ok, true);
+    assert.ok(saved.dayOff[german.id]);
+    const orig = e.ctx.SpreadsheetApp.openById;
+    e.ctx.SpreadsheetApp.openById = (id) => { if (id === "boom") throw new Error("denied"); return orig(id); };
+    e.props.SLOTS_SS_ID = "boom";
+    e.cache = {};
+    const bad = syncR(ownerKey);
+    assert.equal(bad.ok, true);
+    assert.equal(bad.slots.error, "read");
+    assert.ok(Array.isArray(bad.entries));
+    assert.equal(e.externalWrites.length, 0);
+  });
+}
+
 console.log("\nПройдено проверок: " + passed + (process.exitCode ? " (есть ошибки)" : ""));

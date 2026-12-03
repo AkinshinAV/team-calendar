@@ -250,7 +250,7 @@
     adoptHidden(res, true);
     try { localStorage.setItem(LS_CACHE, JSON.stringify(res)); } catch (e) {}
     if (first) initView();
-    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden]);
+    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden, res.slots, res.dayOff]);
     if (sig === lastSig) return;
     lastSig = sig;
     renderAll();
@@ -289,7 +289,7 @@
   function renderAll() {
     if (!data) return;
     $("#top").hidden = false; $("#boardWrap").hidden = false; $("#connect").hidden = true;
-    renderTop(); renderSections(); renderViewFilter(); renderBoard(); renderHints(); renderFab();
+    renderTop(); renderSections(); renderViewFilter(); renderSlots(); renderBoard(); renderHints(); renderFab();
   }
 
   /* ---------- секции: Кухни / Ремонт ---------- */
@@ -461,6 +461,110 @@
   document.addEventListener("click", () => { if (viewMenuOpen) { viewMenuOpen = false; renderViewFilter(); } });
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && viewMenuOpen) { viewMenuOpen = false; renderViewFilter(); } });
 
+  function slotsVisible() {
+    if (!data || !data.slots) return false;
+    if (data.sec === "r") return false;
+    const m = me();
+    if (!m) return false;
+    if (m.role !== "owner" && m.role !== "admin") return false;
+    return viewPerson() === "all";
+  }
+  function isDayOff(pid, date) {
+    if (!data || data.sec === "r" || !data.dayOff) return false;
+    const list = data.dayOff[pid];
+    return Array.isArray(list) && list.indexOf(date) !== -1;
+  }
+  const SLOT_FILL = { f: "#ffffff", b: "#0000FF", l: "#EAD1DC", t: "#00FFFF", m: "#E4E2DC" };
+  const SLOT_WORD = { f: "свободен", b: "нельзя занимать", l: "Людмила", t: "Татьяна", m: "нет данных", o: "" };
+  function safeCssHex(v, fallback) {
+    return /^#[0-9A-F]{6}$/.test(v || "") ? v : fallback;
+  }
+  function slotInk(bg) {
+    const n = parseInt(bg.slice(1), 16);
+    const y = ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000;
+    return y < 150 ? "#ffffff" : "#1F2A28";
+  }
+  function slotsTitle(s) {
+    const names = (s.sheets && s.sheets.length) ? s.sheets : (s.missing || []);
+    if (!names.length) return "Слоты КЦ";
+    return "Слоты КЦ · " + names.map((n) => "«" + n + "»").join(", ");
+  }
+  function slotsWhen(at) {
+    if (!at || at.length < 16) return "";
+    const d = at.slice(0, 10);
+    return "данные на " + Number(d.slice(8, 10)) + " " + monLong(d) + ", " + at.slice(11, 16) + " МСК";
+  }
+  function slotsFailText(s) {
+    if (s.error === "no_sheet") {
+      const name = (s.missing && s.missing[0]) ? s.missing[0] : "этого месяца";
+      return "Листа «" + name + "» нет. Блок заполнится, когда лист появится. Это не «свободно».";
+    }
+    return "Таблица слотов сейчас не открылась. Это не значит, что время свободно.";
+  }
+  function slotsFoot(s) {
+    const bits = [];
+    if (s.missing && s.missing.length) bits.push("Нет листа " + s.missing.map((n) => "«" + n + "»").join(", ") + ".");
+    if ((s.days || []).some((d) => d.miss)) bits.push("Серые клетки — нет данных, это не «свободно».");
+    return bits.join(" ");
+  }
+  function slotCellEl(cell, edge) {
+    const k = cell && cell.k ? cell.k : "m";
+    const bg = k === "o" && cell.c ? safeCssHex(cell.c, "#E4E2DC") : (SLOT_FILL[k] || "#E4E2DC");
+    let tip = SLOT_WORD[k] || "";
+    if (cell && cell.t) tip = tip ? tip + ", " + cell.t : cell.t;
+    return el("div", {
+      class: "sc" + (edge ? " g0" : ""),
+      style: "background:" + bg + ";color:" + slotInk(bg),
+      title: tip
+    }, cell && cell.t ? cell.t : "");
+  }
+  function slotsLegend() {
+    const item = (k, word) => el("span", {}, el("i", { class: "sw k-" + k }), word);
+    return el("div", { class: "slots-leg" },
+      item("f", "свободен"), item("l", "Людмила"), item("t", "Татьяна"), item("b", "нельзя занимать"),
+      el("span", { class: "slots-leg-note", text: "время в ячейке — замер уже стоит" }));
+  }
+  function renderSlots() {
+    const host = $("#slotsHost");
+    if (!host) return;
+    if (!slotsVisible()) { host.hidden = true; host.replaceChildren(); return; }
+    host.hidden = false;
+    const s = data.slots;
+    const head = el("div", { class: "slots-head" },
+      el("div", { class: "slots-title", text: slotsTitle(s) }),
+      el("div", { class: "slots-meta" },
+        el("span", { class: "slots-ro", text: "только чтение" }),
+        s.at ? el("span", { class: "slots-at", text: " · " + slotsWhen(s.at) }) : null));
+    const box = el("section", { class: "slots", "aria-label": "Слоты КЦ, только чтение" }, head);
+    if (!s.ok) {
+      box.append(el("p", { class: "slots-msg", text: slotsFailText(s) }));
+      host.replaceChildren(box);
+      return;
+    }
+    const days = s.days || [];
+    const grid = el("div", { class: "slots-grid", style: "--slot-n:" + (days.length * 3) });
+    grid.append(el("div", { class: "lab corner" }));
+    days.forEach((day) => {
+      const bg = day.miss ? "#E4E2DC" : safeCssHex(day.bg, "#E4E2DC");
+      grid.append(el("div", {
+        class: "sd",
+        style: "background:" + bg + ";color:" + slotInk(bg)
+      }, cap(DOW[dow(day.d)]) + " " + dayNum(day.d)));
+    });
+    ["10:00–11:00", "14:00–15:00", "18:00–19:00"].forEach((lab, si) => {
+      grid.append(el("div", { class: "lab", text: lab }));
+      days.forEach((day) => {
+        const row = !day.miss && day.rows && day.rows[si] ? day.rows[si] : null;
+        for (let k = 0; k < 3; k++) grid.append(slotCellEl(row ? (row[k] || { k: "m" }) : { k: "m" }, k === 0));
+      });
+    });
+    box.append(el("div", { class: "slots-scroll" }, grid));
+    box.append(slotsLegend());
+    const foot = slotsFoot(s);
+    if (foot) box.append(el("p", { class: "slots-msg", text: foot }));
+    host.replaceChildren(box);
+  }
+
   const busyMinutes = (list) => list.reduce((s, e) => s + (toMin(e.t) - toMin(e.f)), 0);
   const nowMinutes = () => (data ? data.nowMin + (Date.now() - fetchedAt) / 60000 : 0);
 
@@ -499,7 +603,9 @@
       const head = el("div", { class: "ch" + (c.today ? " today" : "") });
       if (c.person) head.append(el("b", {}, el("i", { class: "dot", style: "background:" + color }), c.head));
       else head.append(el("b", { text: c.head }));
-      head.append(el("span", { text: bm ? "занят " + durText(bm) : (c.person ? "свободен" : monLong(c.date)) }));
+      const off = !!(c.person && isDayOff(c.pid, c.date));
+      const sub = off ? "Выходной" : (bm ? "занят " + durText(bm) : (c.person ? "свободен" : monLong(c.date)));
+      head.append(el("span", { class: off ? "off" : "", text: sub }));
       const body = el("div", { class: "cb" });
       const col = el("div", { class: "col" + (c.date < t ? " past" : "") + (editable ? " editable" : "") }, head, body);
       list.forEach((e) => {
@@ -626,6 +732,8 @@
     wrap.addEventListener("touchstart", (e) => { if (e.touches.length !== 1) return; active = true; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; t0 = Date.now(); }, { passive: true });
     wrap.addEventListener("touchend", (e) => {
       if (!active) return; active = false;
+      const slots = e.target && e.target.closest ? e.target.closest(".slots-scroll") : null;
+      if (slots && slots.scrollWidth > slots.clientWidth + 2) return;
       const b = $("#board");
       if (b.scrollWidth > b.clientWidth + 2) return;
       const t = e.changedTouches[0], dx = t.clientX - x0, dy = t.clientY - y0;

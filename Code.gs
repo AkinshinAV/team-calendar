@@ -4,6 +4,10 @@
  * откройте меню «Календарь» → «1. Первичная настройка».
  * Все права проверяются здесь, на сервере. Токен бота хранится только
  * в свойствах скрипта и в коде не пишется.
+ *
+ * Чужие таблицы (слоты КЦ и график МПП) только читаются: openById, getSheets,
+ * getName, getMaxRows, getMaxColumns, getRange, getDisplayValues, getBackgrounds.
+ * Запись, закраска и формат там не вызываются. Своя таблица по-прежнему пишется.
  */
 
 var BOT_NAME = "kalendar_zanyatosti_akv_bot";
@@ -26,6 +30,14 @@ var H_ENTRIES = ["ID", "Сотрудник (ID)", "Сотрудник", "Дат�
 var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало", "Секция"];
 var SEC_IDS = ["k", "r"];
 var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow", "saveView"];
+
+// Чужие книги. Подмена без правки кода: свойства SLOTS_SS_ID и MPP_SS_ID.
+var SLOTS_SS_DEFAULT = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
+var MPP_SS_DEFAULT = "1arVDKSLOOOGEqwAWZBqp1YjRY5iB_wK3kzcMDLvqb4k";
+var MPP_ALIAS_SHEET = "Соответствия МПП";
+var MONTH_NOM = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+var EXT_MAX_ROWS = 80;
+var EXT_MAX_COLS = 40;
 
 /* ---------- время ---------- */
 
@@ -528,6 +540,8 @@ function attachSync_(c, body, res) {
   res.secs = s.secs;
   if (s.viewHidden) res.viewHidden = s.viewHidden;
   if (s.settings) res.settings = s.settings;
+  if (s.slots) res.slots = s.slots;
+  if (s.dayOff) res.dayOff = s.dayOff;
   return res;
 }
 
@@ -549,6 +563,617 @@ function cleanText_(s, max) {
   var t = str_(s).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
   return t.slice(0, max);
 }
+
+/* ---------- чужие таблицы: только чтение ---------- */
+/* Слоты КЦ: лист «Декабрь Слоты 2026» (месяц и год в названии).
+   График МПП: лист «График МПП декабрь». День — номер в строке дней, не дата.
+   ПАА в графике — это Алексей в календаре. Как поменять соответствие:
+   1) свойство скрипта MPP_NAMES, JSON {"ПАА":"Алексей"} — ключ как в графике, значение как в календаре;
+   2) лист «Соответствия МПП» в ЭТОЙ таблице: колонка A как в графике, B как в календаре, строка 1 заголовок.
+   Нижнее перекрывает верхнее. Герман совпадает по имени и без настройки. */
+
+function nowStamp_() {
+  return Utilities.formatDate(now_(), TZ, "yyyy-MM-dd HH:mm");
+}
+
+function propOf_(props, key) {
+  try {
+    var v = props.getProperty(key);
+    if (v === null) return "";
+    if (v === undefined) return "";
+    return str_(v).trim();
+  } catch (e) {
+    return "";
+  }
+}
+
+function cacheGet_(key) {
+  try {
+    var c = CacheService.getScriptCache();
+    if (!c) return "";
+    var v = c.get(key);
+    if (v === null) return "";
+    if (v === undefined) return "";
+    return String(v);
+  } catch (e) {
+    return "";
+  }
+}
+
+function cachePut_(key, val, sec) {
+  try {
+    var c = CacheService.getScriptCache();
+    if (!c) return;
+    var t = sec;
+    if (t < 1) t = 1;
+    if (t > 21600) t = 21600;
+    c.put(key, String(val), t);
+  } catch (e) {}
+}
+
+function normName_(s) {
+  return str_(s).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase().replace(/\u0451/g, "\u0435");
+}
+
+function monthCap_(m) {
+  var n = MONTH_NOM[m - 1];
+  if (!n) return "";
+  return n.charAt(0).toUpperCase() + n.slice(1);
+}
+
+function isoDate_(y, m, d) {
+  return String(y) + "-" + two_(m) + "-" + two_(d);
+}
+
+function datesOf_(from, to) {
+  var out = [];
+  var d = from;
+  var guard = 0;
+  while (d <= to) {
+    out.push(d);
+    d = addDays_(d, 1);
+    guard++;
+    if (guard >= 21) break;
+  }
+  return out;
+}
+
+function monthsOf_(dates) {
+  var out = [];
+  var seen = {};
+  var i;
+  for (i = 0; i < dates.length; i++) {
+    var ds = dates[i];
+    var key = ds.slice(0, 7);
+    if (seen[key]) continue;
+    seen[key] = true;
+    out.push({ y: Number(ds.slice(0, 4)), m: Number(ds.slice(5, 7)), key: key });
+  }
+  return out;
+}
+
+function extBook_(id) {
+  var ss = SpreadsheetApp.openById(id);
+  return {
+    sheets: function () {
+      var all = ss.getSheets();
+      var out = [];
+      var i;
+      for (i = 0; i < all.length; i++) out.push(roSheet_(all[i]));
+      return out;
+    }
+  };
+}
+
+function roSheet_(sh) {
+  return {
+    name: function () { return sh.getName(); },
+    grid: function () {
+      var rows = sh.getMaxRows();
+      var cols = sh.getMaxColumns();
+      if (rows > EXT_MAX_ROWS) rows = EXT_MAX_ROWS;
+      if (cols > EXT_MAX_COLS) cols = EXT_MAX_COLS;
+      if (rows < 1) rows = 1;
+      if (cols < 1) cols = 1;
+      var rg = sh.getRange(1, 1, rows, cols);
+      return { v: rg.getDisplayValues(), bg: rg.getBackgrounds() };
+    }
+  };
+}
+
+function safeHex_(v) {
+  var t = str_(v).trim().toLowerCase();
+  var m = /^#([0-9a-f]{3})$/.exec(t);
+  if (m) {
+    var x = m[1];
+    t = "#" + x.charAt(0) + x.charAt(0) + x.charAt(1) + x.charAt(1) + x.charAt(2) + x.charAt(2);
+  }
+  if (!/^#[0-9a-f]{6}$/.test(t)) return "";
+  return t.toUpperCase();
+}
+
+function isWhiteHex_(h) {
+  if (h === "") return true;
+  if (h === "#FFFFFF") return true;
+  return false;
+}
+
+function slotKind_(bg) {
+  var h = safeHex_(bg);
+  if (h === "") return "f";
+  var r = parseInt(h.slice(1, 3), 16);
+  var g = parseInt(h.slice(3, 5), 16);
+  var b = parseInt(h.slice(5, 7), 16);
+  if (r > 248) {
+    if (g > 248) {
+      if (b > 248) return "f";
+    }
+  }
+  if (b > 220) {
+    if (r < 50) {
+      if (g < 90) return "b";
+      if (g > 220) return "t";
+    }
+  }
+  if (r > 200) {
+    if (r < 250) {
+      if (g > 180) {
+        if (g < 230) {
+          if (b > 190) {
+            if (b < 240) return "l";
+          }
+        }
+      }
+    }
+  }
+  return "o";
+}
+
+function cellText_(v) {
+  var t = str_(v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (t.length > 12) t = t.slice(0, 12);
+  return t;
+}
+
+function valAt_(grid, r, c) {
+  if (!grid.v) return "";
+  if (!grid.v[r]) return "";
+  if (c < 0) return "";
+  if (c >= grid.v[r].length) return "";
+  return grid.v[r][c];
+}
+
+function bgAt_(grid, r, c) {
+  if (!grid.bg) return "";
+  if (!grid.bg[r]) return "";
+  if (c < 0) return "";
+  if (c >= grid.bg[r].length) return "";
+  return grid.bg[r][c];
+}
+
+function packCell_(grid, r, c) {
+  var text = cellText_(valAt_(grid, r, c));
+  var bg = bgAt_(grid, r, c);
+  var k = slotKind_(bg);
+  var o = { k: k };
+  if (text !== "") o.t = text;
+  if (k === "o") {
+    var hx = safeHex_(bg);
+    if (hx !== "") o.c = hx;
+  }
+  return o;
+}
+
+function headBg_(grid, r, c) {
+  var h = safeHex_(bgAt_(grid, r, c));
+  if (isWhiteHex_(h)) {
+    var h2 = safeHex_(bgAt_(grid, r + 1, c));
+    if (!isWhiteHex_(h2)) return h2;
+  }
+  if (isWhiteHex_(h)) return "#E4E2DC";
+  return h;
+}
+
+function normLabel_(v) {
+  return str_(v).replace(/\s+/g, "").replace(/\u2013/g, "-").replace(/\u2014/g, "-").replace(/\./g, ":");
+}
+
+function slotIndex_(v) {
+  var s = normLabel_(v);
+  if (s.indexOf("10:00-11:00") !== -1) return 0;
+  if (s.indexOf("14:00-15:00") !== -1) return 1;
+  if (s.indexOf("18:00-19:00") !== -1) return 2;
+  return -1;
+}
+
+function parseDm_(v) {
+  var s = str_(v).trim();
+  var m = /^(\d{1,2})\.(\d{1,2})$/.exec(s);
+  if (!m) m = /^(\d{1,2})\.(\d{1,2})\.\d{2,4}$/.exec(s);
+  if (!m) return null;
+  var day = Number(m[1]);
+  var mon = Number(m[2]);
+  if (day < 1) return null;
+  if (day > 31) return null;
+  if (mon < 1) return null;
+  if (mon > 12) return null;
+  return { d: day, m: mon };
+}
+
+function slotsTitleInfo_(name) {
+  var n = normName_(name);
+  var i;
+  for (i = 0; i < MONTH_NOM.length; i++) {
+    var prefix = MONTH_NOM[i] + " слоты ";
+    if (n.indexOf(prefix) !== 0) continue;
+    var rest = n.slice(prefix.length).trim();
+    if (/^\d{4}$/.test(rest)) return { month: i + 1, year: Number(rest) };
+  }
+  return null;
+}
+
+function findSlotsSheet_(book, year, month) {
+  var sheets = book.sheets();
+  var i;
+  for (i = 0; i < sheets.length; i++) {
+    var info = slotsTitleInfo_(sheets[i].name());
+    if (!info) continue;
+    if (info.year !== year) continue;
+    if (info.month !== month) continue;
+    return sheets[i];
+  }
+  return null;
+}
+
+function mppTitleInfo_(name) {
+  var n = normName_(name);
+  var prefix = "график мпп ";
+  if (n.indexOf(prefix) !== 0) return null;
+  var rest = n.slice(prefix.length).trim();
+  var year = 0;
+  var monthName = rest;
+  var sp = rest.lastIndexOf(" ");
+  if (sp > 0) {
+    var tail = rest.slice(sp + 1);
+    if (/^\d{4}$/.test(tail)) {
+      year = Number(tail);
+      monthName = rest.slice(0, sp).trim();
+    }
+  }
+  var i;
+  for (i = 0; i < MONTH_NOM.length; i++) {
+    if (MONTH_NOM[i] === monthName) return { month: i + 1, year: year };
+  }
+  return null;
+}
+
+function findMppSheet_(book, year, month) {
+  var sheets = book.sheets();
+  var loose = null;
+  var i;
+  for (i = 0; i < sheets.length; i++) {
+    var info = mppTitleInfo_(sheets[i].name());
+    if (!info) continue;
+    if (info.month !== month) continue;
+    if (info.year === year) return sheets[i];
+    if (info.year === 0) loose = sheets[i];
+  }
+  return loose;
+}
+
+function parseSlotsGrid_(grid, year, month, title) {
+  var anchors = [];
+  var labels = [];
+  var r;
+  var c;
+  for (r = 0; r < grid.v.length; r++) {
+    var row = grid.v[r];
+    if (!row) row = [];
+    for (c = 1; c < row.length; c++) {
+      var dm = parseDm_(row[c]);
+      if (!dm) continue;
+      if (dm.m !== month) continue;
+      anchors.push({ r: r, c: c, d: dm.d });
+    }
+    var lab = slotIndex_(row[0]);
+    if (lab >= 0) labels.push({ r: r, idx: lab });
+  }
+  var dateRows = [];
+  var seenRow = {};
+  var i;
+  for (i = 0; i < anchors.length; i++) {
+    if (seenRow[anchors[i].r]) continue;
+    seenRow[anchors[i].r] = true;
+    dateRows.push(anchors[i].r);
+  }
+  dateRows.sort(function (a, b) { return a - b; });
+  var days = {};
+  for (i = 0; i < dateRows.length; i++) {
+    var dr = dateRows[i];
+    var next = 999;
+    if (i + 1 < dateRows.length) next = dateRows[i + 1];
+    var slotRow = [-1, -1, -1];
+    var j;
+    for (j = 0; j < labels.length; j++) {
+      if (labels[j].r <= dr) continue;
+      if (labels[j].r >= next) continue;
+      if (labels[j].r > dr + 6) continue;
+      slotRow[labels[j].idx] = labels[j].r;
+    }
+    var onRow = [];
+    for (j = 0; j < anchors.length; j++) {
+      if (anchors[j].r === dr) onRow.push(anchors[j]);
+    }
+    onRow.sort(function (a, b) { return a.c - b.c; });
+    for (j = 0; j < onRow.length; j++) {
+      var span = 3;
+      if (j + 1 < onRow.length) span = onRow[j + 1].c - onRow[j].c;
+      if (span > 3) span = 3;
+      if (span < 1) span = 1;
+      var rows = [];
+      var s;
+      for (s = 0; s < 3; s++) {
+        var triple = [];
+        var k;
+        for (k = 0; k < 3; k++) {
+          if (slotRow[s] < 0) triple.push({ k: "m" });
+          else if (k >= span) triple.push({ k: "m" });
+          else triple.push(packCell_(grid, slotRow[s], onRow[j].c + k));
+        }
+        rows.push(triple);
+      }
+      days[isoDate_(year, month, onRow[j].d)] = { bg: headBg_(grid, dr, onRow[j].c), rows: rows };
+    }
+  }
+  var count = 0;
+  var dk;
+  for (dk in days) {
+    if (Object.prototype.hasOwnProperty.call(days, dk)) count++;
+  }
+  return { ok: true, title: title, at: nowStamp_(), days: days, grid: count > 0 };
+}
+
+function loadSlotsMonth_(id, year, month) {
+  var key = "tc_s_" + id + "_" + year + "_" + month;
+  var cached = cacheGet_(key);
+  if (cached !== "") {
+    try { return JSON.parse(cached); } catch (e0) {}
+  }
+  var expect = monthCap_(month) + " Слоты " + year;
+  var book = extBook_(id);
+  var sh = findSlotsSheet_(book, year, month);
+  var parsed;
+  var ttl = 30;
+  if (!sh) parsed = { ok: false, title: expect, at: "", days: {}, grid: false };
+  else {
+    parsed = parseSlotsGrid_(sh.grid(), year, month, sh.name());
+    if (parsed.grid) ttl = 120;
+  }
+  cachePut_(key, JSON.stringify(parsed), ttl);
+  return parsed;
+}
+
+function slotsFor_(c, from, to) {
+  var id = propOf_(c.props, "SLOTS_SS_ID");
+  if (id === "") id = SLOTS_SS_DEFAULT;
+  var dates = datesOf_(from, to);
+  var months = monthsOf_(dates);
+  var found = [];
+  var missing = [];
+  var byDate = {};
+  var ats = [];
+  var i;
+  for (i = 0; i < months.length; i++) {
+    var p = loadSlotsMonth_(id, months[i].y, months[i].m);
+    if (!p.ok) missing.push(p.title);
+    else {
+      found.push(p.title);
+      if (p.at) ats.push(p.at);
+      var dkey;
+      for (dkey in p.days) {
+        if (!Object.prototype.hasOwnProperty.call(p.days, dkey)) continue;
+        byDate[dkey] = p.days[dkey];
+      }
+    }
+  }
+  if (found.length === 0) return { ok: false, error: "no_sheet", sheets: [], missing: missing, days: [], at: "" };
+  var days = [];
+  for (i = 0; i < dates.length; i++) {
+    var hit = byDate[dates[i]];
+    if (hit) days.push({ d: dates[i], bg: hit.bg, rows: hit.rows });
+    else days.push({ d: dates[i], miss: true });
+  }
+  var at = "";
+  for (i = 0; i < ats.length; i++) {
+    if (at === "") at = ats[i];
+    else if (ats[i] < at) at = ats[i];
+  }
+  return { ok: true, sheets: found, missing: missing, days: days, at: at };
+}
+
+function safeSlots_(c, from, to) {
+  try {
+    return slotsFor_(c, from, to);
+  } catch (e) {
+    Logger.log("slots read " + errorText_(e));
+    return { ok: false, error: "read", sheets: [], missing: [], days: [], at: "" };
+  }
+}
+
+function dayNumCell_(v) {
+  var s = str_(v).trim();
+  if (!/^\d{1,2}$/.test(s)) return 0;
+  var n = Number(s);
+  if (n < 1) return 0;
+  if (n > 31) return 0;
+  return n;
+}
+
+function dayHeader_(grid) {
+  var best = null;
+  var r;
+  for (r = 0; r < grid.v.length; r++) {
+    var row = grid.v[r];
+    if (!row) row = [];
+    var pos = {};
+    var count = 0;
+    var c;
+    for (c = 0; c < row.length; c++) {
+      var n = dayNumCell_(row[c]);
+      if (!n) continue;
+      if (pos[n] !== undefined) continue;
+      pos[n] = c;
+      count++;
+    }
+    if (pos[1] === undefined) continue;
+    if (pos[2] === undefined) continue;
+    if (pos[3] === undefined) continue;
+    if (pos[1] >= pos[2]) continue;
+    if (pos[2] >= pos[3]) continue;
+    if (!best) best = { row: r, pos: pos, nameCol: pos[1] - 1, count: count };
+    else if (count > best.count) best = { row: r, pos: pos, nameCol: pos[1] - 1, count: count };
+  }
+  return best;
+}
+
+function parseMppGrid_(grid) {
+  var header = dayHeader_(grid);
+  if (!header) return { ok: true, people: {}, grid: false };
+  if (header.nameCol < 0) return { ok: true, people: {}, grid: false };
+  var people = {};
+  var r;
+  for (r = header.row + 1; r < grid.v.length; r++) {
+    var name = normName_(valAt_(grid, r, header.nameCol));
+    if (name === "") continue;
+    if (name.indexOf("имя сотрудника") !== -1) continue;
+    if (name === "всего дней") continue;
+    var days = {};
+    var d;
+    for (d = 1; d <= 31; d++) {
+      if (header.pos[d] === undefined) continue;
+      days[String(d)] = str_(valAt_(grid, r, header.pos[d])).trim();
+    }
+    people[name] = days;
+  }
+  return { ok: true, people: people, grid: true };
+}
+
+function loadMppMonth_(id, year, month) {
+  var key = "tc_m_" + id + "_" + year + "_" + month;
+  var cached = cacheGet_(key);
+  if (cached !== "") {
+    try { return JSON.parse(cached); } catch (e0) {}
+  }
+  var book = extBook_(id);
+  var sh = findMppSheet_(book, year, month);
+  var parsed;
+  var ttl = 30;
+  if (!sh) parsed = { ok: true, people: {}, grid: false };
+  else {
+    parsed = parseMppGrid_(sh.grid());
+    if (parsed.grid) ttl = 120;
+  }
+  cachePut_(key, JSON.stringify(parsed), ttl);
+  return parsed;
+}
+
+function aliasSheetMap_(into) {
+  var sh = null;
+  try { sh = ss_().getSheetByName(MPP_ALIAS_SHEET); } catch (e) { sh = null; }
+  if (!sh) return;
+  var last = 0;
+  try { last = sh.getLastRow(); } catch (e2) { return; }
+  if (last < 2) return;
+  var rows;
+  try { rows = sh.getRange(2, 1, last - 1, 2).getValues(); } catch (e3) { return; }
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var a = normName_(rows[i][0]);
+    var b = normName_(rows[i][1]);
+    if (a === "") continue;
+    if (b === "") continue;
+    into[a] = b;
+  }
+}
+
+function mppAliases_(props) {
+  var map = {};
+  map["паа"] = "алексей";
+  var raw = propOf_(props, "MPP_NAMES");
+  if (raw !== "") {
+    try {
+      var o = JSON.parse(raw);
+      if (Object.prototype.toString.call(o) === "[object Object]") {
+        var k;
+        for (k in o) {
+          if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+          var nk = normName_(k);
+          var nv = normName_(o[k]);
+          if (nk === "") continue;
+          if (nv === "") continue;
+          map[nk] = nv;
+        }
+      }
+    } catch (e2) {}
+  }
+  aliasSheetMap_(map);
+  return map;
+}
+
+function peopleByNorm_(c) {
+  var map = {};
+  var i;
+  for (i = 0; i < c.people.length; i++) {
+    var p = c.people[i];
+    if (!p.active) continue;
+    if (!hasSec_(p, "k")) continue;
+    var n = normName_(p.name);
+    if (n === "") continue;
+    if (!map[n]) map[n] = [];
+    map[n].push(p.id);
+  }
+  return map;
+}
+
+function dayOffFor_(c, from, to) {
+  var id = propOf_(c.props, "MPP_SS_ID");
+  if (id === "") id = MPP_SS_DEFAULT;
+  var aliases = mppAliases_(c.props);
+  var who = peopleByNorm_(c);
+  var dates = datesOf_(from, to);
+  var months = monthsOf_(dates);
+  var loaded = {};
+  var i;
+  for (i = 0; i < months.length; i++) loaded[months[i].key] = loadMppMonth_(id, months[i].y, months[i].m);
+  var out = {};
+  var seen = {};
+  for (i = 0; i < dates.length; i++) {
+    var ds = dates[i];
+    var pack = loaded[ds.slice(0, 7)];
+    if (!pack) continue;
+    if (!pack.people) continue;
+    var day = String(Number(ds.slice(8, 10)));
+    var sched;
+    for (sched in pack.people) {
+      if (!Object.prototype.hasOwnProperty.call(pack.people, sched)) continue;
+      if (pack.people[sched][day] !== "0") continue;
+      var cal = aliases[sched];
+      if (!cal) cal = sched;
+      var ids = who[cal];
+      if (!ids) continue;
+      var j;
+      for (j = 0; j < ids.length; j++) {
+        var mark = ids[j] + " " + ds;
+        if (seen[mark]) continue;
+        seen[mark] = true;
+        if (!out[ids[j]]) out[ids[j]] = [];
+        out[ids[j]].push(ds);
+      }
+    }
+  }
+  return out;
+}
+
 
 /* ---------- sync ---------- */
 
@@ -603,6 +1228,20 @@ function handleSync_(c, body) {
   };
   if (c.P.seeAll) res.viewHidden = loadViewHidden_(c);
   if (c.P.owner) res.settings = settings_(c);
+  if (c.sec === "k") {
+    if (c.u.role === "owner") res.slots = safeSlots_(c, from, to);
+    else if (c.u.role === "admin") res.slots = safeSlots_(c, from, to);
+  }
+  if (c.sec === "k") {
+    if (c.P.seeAll) {
+      try {
+        res.dayOff = dayOffFor_(c, from, to);
+      } catch (eOff) {
+        Logger.log("mpp read " + errorText_(eOff));
+        res.dayOff = {};
+      }
+    }
+  }
   return res;
 }
 

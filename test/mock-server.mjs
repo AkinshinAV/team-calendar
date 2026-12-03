@@ -18,6 +18,7 @@ const mk = (name, role, perms, sec) => {
   return { id: r.id, key: env.keyOf(r.id) };
 };
 const alex = mk("Алексей", "admin", { seeAll: true, archive: true });
+const german = mk("Герман", "manager");
 const viewer = mk("Дмитрий", "admin", { seeAll: true });
 const ivan = mk("Иван Петров", "manager");
 const maria = mk("Мария", "manager");
@@ -75,7 +76,42 @@ env.call({ action: "updatePerson", key: ownerKey, id: alex.id, telegram: "@alex_
 env.call({ action: "updatePerson", key: ownerKey, id: viewer.id, telegram: "dmitry_tg", summary: true });
 env.tg.updates.push({ update_id: 900, message: { chat: { id: 77, type: "private" }, from: { username: "alex_tg" }, text: "/start" } });
 env.call({ action: "tgRefresh", key: ownerKey });
-const keys = { roman: roman.key, lena: lena.key, boris: boris.key, owner: ownerKey, alex: alex.key, viewer: viewer.key, ivan: ivan.key, maria: maria.key, sergey: sergey.key, olga: olga.key };
+const keys = { roman: roman.key, lena: lena.key, boris: boris.key, owner: ownerKey, alex: alex.key, german: german.key, viewer: viewer.key, ivan: ivan.key, maria: maria.key, sergey: sergey.key, olga: olga.key };
+
+// Мок внешних таблиц (только для локальных скриншотов). Живые таблицы сервер не пишет.
+const SLOTS_ID = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
+const MPP_ID = "1arVDKSLOOOGEqwAWZBqp1YjRY5iB_wK3kzcMDLvqb4k";
+const Y = "#ffff00", O = "#ff9900", BL = "#0000ff", PK = "#ead1dc", CY = "#00ffff";
+const slotSheet = "Декабрь Слоты 2026";
+env.putExt(SLOTS_ID, slotSheet, 8, 1, "10:00-11:00", "#c9daf8");
+env.putExt(SLOTS_ID, slotSheet, 9, 1, "14:00-15:00", "#c9daf8");
+env.putExt(SLOTS_ID, slotSheet, 10, 1, "18:00-19:00", "#c9daf8");
+const heads = [Y, Y, Y, Y, O, O, Y];
+const cells = [
+  [[["", Y], ["", Y], ["", BL]], [["", Y], ["", BL], ["", BL]], [["", Y], ["", Y], ["", BL]]],
+  [[["", Y], ["11.00", CY], ["", BL]], [["", Y], ["", BL], ["", BL]], [["18.30", PK], ["", Y], ["", BL]]],
+  [[["11.30", PK], ["", BL], ["", BL]], [["", Y], ["", BL], ["", BL]], [["", Y], ["", Y], ["", BL]]],
+  [[["", BL], ["", BL], ["", BL]], [["", Y], ["", BL], ["", BL]], [["", BL], ["19.30", CY], ["", BL]]],
+  [[["", Y], ["", Y], ["", BL]], [["13.00", PK], ["", BL], ["", BL]], [["18.00", PK], ["18.00", CY], ["", BL]]],
+  [[["", Y], ["11.00", CY], ["", BL]], [["", Y], ["", BL], ["", BL]], [["", Y], ["", Y], ["", BL]]],
+  [[["", Y], ["", Y], ["", BL]], [["", Y], ["", BL], ["", BL]], [["", Y], ["", Y], ["", BL]]]
+];
+for (let day = 1; day <= 7; day++) {
+  const col = 2 + (day - 1) * 3;
+  env.putExt(SLOTS_ID, slotSheet, 6, col, String(day).padStart(2, "0") + ".12", heads[day - 1]);
+  for (let s = 0; s < 3; s++) for (let k = 0; k < 3; k++) {
+    const [text, bg] = cells[day - 1][s][k];
+    if (bg === Y) continue;
+    env.putExt(SLOTS_ID, slotSheet, 8 + s, col + k, text, bg);
+  }
+}
+const mppSheet = "График МПП декабрь";
+env.putExt(MPP_ID, mppSheet, 6, 2, "Имя сотрудника");
+for (let d = 1; d <= 31; d++) env.putExt(MPP_ID, mppSheet, 6, 2 + d, String(d));
+env.putExt(MPP_ID, mppSheet, 7, 2, "ПАА");
+[1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0].forEach((v, i) => env.putExt(MPP_ID, mppSheet, 7, 3 + i, v));
+env.putExt(MPP_ID, mppSheet, 9, 2, "Герман");
+[1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0].forEach((v, i) => env.putExt(MPP_ID, mppSheet, 9, 3 + i, v));
 fs.mkdirSync("/tmp/tc-test", { recursive: true });
 fs.writeFileSync("/tmp/tc-test/keys.json", JSON.stringify(keys));
 
