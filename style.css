@@ -341,6 +341,13 @@ button.li:active { background: var(--plaster); }
 .visit-fmt { margin-top: 2px; font-size: .82rem; }
 .visit-addr { margin-top: 2px; font-size: .78rem; color: var(--muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .visit-meta { margin-top: 3px; font-size: .75rem; color: var(--ink); }
+.mop-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.mop-row span { font-size: .72rem; font-weight: 700; letter-spacing: .04em; color: var(--muted); }
+.mop-row select {
+  height: 36px; min-width: 108px; max-width: 100%; padding: 0 8px;
+  border: 1px solid var(--line); border-radius: 10px; background: #fff; font-weight: 700;
+}
+.mop-row select:disabled { opacity: .6; }
 @media (max-width: 420px) {
   .slots { padding: 8px 8px 6px; border-radius: 14px; }
   .slots-title { font-size: .82rem; }

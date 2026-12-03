@@ -862,4 +862,94 @@ console.log("Замеры КЦ за выбранный день");
   });
 }
 
+console.log("МОП и смена месяца");
+{
+  const SLOTS = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
+  const e = createEnv({ now: "2026-12-03T09:00:00Z" });
+  const { ownerKey } = e.setup();
+  const mgr = e.call({ action: "addPerson", key: ownerKey, name: "Иван", role: "manager" });
+  const adm = e.call({ action: "addPerson", key: ownerKey, name: "Алексей", role: "admin" });
+  const sheet = "Декабрь Слоты 2026";
+  const list = ["ПАА", "ЛДА", "БГВ"];
+  ["Дата", "Время", "Имя", "Телефон", "Формат встречи", "Адрес", "МППТ"].forEach((h, i) => e.putExt(SLOTS, sheet, 10, i + 1, h));
+  e.putExt(SLOTS, sheet, 10, 37, "МОП");
+  e.putExt(SLOTS, sheet, 10, 38, "Статус");
+  const ban = (row, day) => {
+    e.putExt(SLOTS, sheet, row, 11, String(day));
+    e.putExt(SLOTS, sheet, row, 12, "декабрь");
+    e.putExt(SLOTS, sheet, row, 13, "2026 г.");
+  };
+  const visit = (row, date, time, name, phone, mop) => {
+    if (date) e.putExt(SLOTS, sheet, row, 1, date);
+    e.putExt(SLOTS, sheet, row, 2, time);
+    e.putExt(SLOTS, sheet, row, 3, name);
+    e.putExt(SLOTS, sheet, row, 4, phone);
+    e.putExt(SLOTS, sheet, row, 5, "Выезд");
+    e.putExt(SLOTS, sheet, row, 37, mop);
+    e.setExtList(SLOTS, sheet, row, 37, list);
+  };
+  ban(11, 2);
+  visit(12, "02.12", "11.00", "ЕЛЕНА", "79031825440", "ПАА");
+  visit(13, "02.12", "11.00 ОТМЕНА КЛИЕНТОМ", "ТАТЬЯНА", "79130000000", "БГВ");
+  visit(14, "", "18.30", "Владимир", "79150000000", "БГВ");
+  ban(15, 3);
+  visit(16, "", "11.30", "Валерия", "79770000000", "ЛДА");
+  ban(17, 31);
+  visit(18, "", "10.00", "Конец", "79000000000", "ПАА");
+  const syncR = (key, from, to, extra = {}) => e.call({ action: "sync", key, from, to, ...extra });
+  const setMop = (key, date, time, name, mop, extra = {}) => e.call({ action: "setMop", key, date, time, name, mop, ...extra });
+  t("список МОП берётся из проверки колонки AK, не из МППТ", () => {
+    const r = syncR(ownerKey, "2026-12-02", "2026-12-03");
+    assert.deepEqual(r.visits.lists["2026-12"], ["БГВ", "ЛДА", "ПАА"]);
+    assert.equal(r.visits.byDay["2026-12-02"].find((x) => x.name === "ЕЛЕНА").mop, "ПАА");
+    assert.equal(JSON.stringify(r.visits).includes("7903"), false);
+  });
+  t("админ пишет только AK этой строки, если дата, время и имя совпали", () => {
+    const r = setMop(ownerKey, "2026-12-02", "11:00", "ЕЛЕНА", "бгв", { withSync: true, from: "2026-12-02", to: "2026-12-02" });
+    assert.equal(r.ok, true);
+    assert.equal(r.mop, "БГВ");
+    assert.equal(r.visits.byDay["2026-12-02"].find((x) => x.name === "ЕЛЕНА").mop, "БГВ");
+    assert.deepEqual(e.mopWrites, [{ sheet, row: 12, col: 37, value: "БГВ" }]);
+    assert.deepEqual(e.externalWrites, ["Декабрь Слоты 2026 setValue"]);
+    const row = e.externalSheet(SLOTS, sheet).cells[11];
+    assert.equal(row[0], "02.12");
+    assert.equal(row[2], "ЕЛЕНА");
+    assert.equal(row[3], "79031825440");
+    assert.equal(row[36], "БГВ");
+    const again = syncR(ownerKey, "2026-12-02", "2026-12-02");
+    assert.equal(again.visits.byDay["2026-12-02"].find((x) => x.name === "ЕЛЕНА").mop, "БГВ");
+  });
+  t("менеджер, чужое имя, две строки, чужой код и отмена не пишут AK", () => {
+    const n0 = e.mopWrites.length;
+    assert.equal(setMop(e.keyOf(mgr.id), "2026-12-02", "11:00", "ЕЛЕНА", "ЛДА").error, "no_rights");
+    assert.equal(setMop(ownerKey, "2026-12-02", "11:00", "Нет такого", "ЛДА").error, "not_found");
+    assert.equal(setMop(ownerKey, "2026-12-02", "11:00", "ТАТЬЯНА", "ЛДА").error, "not_found");
+    assert.equal(setMop(ownerKey, "2026-12-02", "18:30", "Владимир", "ХХХ").error, "bad_mop");
+    assert.equal(e.call({ action: "setMop", key: ownerKey, sec: "r", date: "2026-12-02", time: "18:30", name: "Владимир", mop: "ЛДА" }).error, "no_rights");
+    visit(19, "02.12", "11.00", "ЕЛЕНА", "79030000000", "ПАА");
+    e.cache = {};
+    assert.equal(setMop(ownerKey, "2026-12-02", "11:00", "ЕЛЕНА", "ЛДА").error, "ambiguous");
+    assert.equal(e.mopWrites.length, n0);
+  });
+  t("админ меняет МОП, стык декабря и января не затирает декабрь", () => {
+    const r = setMop(e.keyOf(adm.id), "2026-12-02", "18:30", "Владимир", "лда");
+    assert.equal(r.ok, true);
+    assert.equal(r.mop, "ЛДА");
+    assert.equal(e.mopWrites[e.mopWrites.length - 1].col, 37);
+    assert.equal(e.mopWrites[e.mopWrites.length - 1].value, "ЛДА");
+    const cross = syncR(ownerKey, "2026-12-31", "2027-01-02");
+    assert.equal(cross.slots.ok, true);
+    assert.ok(cross.slots.missing.includes("Январь Слоты 2027"));
+    assert.equal(cross.slots.days.find((d) => d.d === "2027-01-01").miss, true);
+    assert.equal(cross.visits.byDay["2026-12-31"][0].name, "Конец");
+    assert.ok(cross.visits.missingMonths.includes("2027-01"));
+    const jan = syncR(ownerKey, "2027-01-01", "2027-01-02");
+    assert.equal(jan.slots.error, "no_sheet");
+    assert.equal(jan.visits.error, "no_sheet");
+    const n = e.mopWrites.length;
+    assert.equal(setMop(ownerKey, "2027-01-02", "11:00", "ЕЛЕНА", "БГВ").error, "no_sheet");
+    assert.equal(e.mopWrites.length, n);
+  });
+}
+
 console.log("\nПройдено проверок: " + passed + (process.exitCode ? " (есть ошибки)" : ""));

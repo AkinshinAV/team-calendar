@@ -49,6 +49,16 @@ try {
   if (day2.title.indexOf("2 декабря") < 0) fail("заголовок не на 2 декабря: " + day2.title);
   if (day2.names.join(",") !== "Елена,Владимир") fail("на 2 декабря не те имена: " + day2.names.join(","));
   if (/7903|7913|7915|7977|ОТМЕНА|отмена/.test(day2.text)) fail("телефон или отмена попали на экран");
+  const opts = await pg.eval(`[...document.querySelectorAll('.visit select')].map(s => ({ v: s.value, o: [...s.options].map(x => x.value) }))`);
+  console.log("mop", JSON.stringify(opts));
+  if (!opts.length || opts[0].v !== "ПАА") fail("у Елены не выбран ПАА");
+  if (!opts[0].o.includes("ЛДА") || !opts[0].o.includes("БГВ")) fail("в списке нет кодов из колонки AK");
+  await pg.eval(mark);
+  await pg.shot(out + "/visits-desktop.png");
+  await pg.eval(`(() => { const s = document.querySelector('.visit select'); s.value = 'БГВ'; s.dispatchEvent(new Event('change')); })()`);
+  await pg.sleep(900);
+  const wrote = await pg.eval(`document.querySelector('.visit select') && document.querySelector('.visit select').value`);
+  if (wrote !== "БГВ") fail("смена МОП не сохранилась: " + wrote);
   await clickDay(pg, 3);
   let day3 = await pg.eval(visitState);
   console.log("day3", JSON.stringify(day3));
@@ -56,8 +66,6 @@ try {
   if (day3.names.join(",") !== "Валерия") fail("3 декабря должно быть только Валерия: " + day3.names.join(","));
   if (/Елена|Владимир/.test(day3.names.join(","))) fail("список не сменился");
   await clickDay(pg, 2);
-  await pg.eval(mark);
-  await pg.shot(out + "/visits-desktop.png");
   if (pg.logs.filter((l) => /EXC /.test(l)).length) fail("консоль: " + pg.logs.join(" | "));
   await pg.close();
 

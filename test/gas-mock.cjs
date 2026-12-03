@@ -33,11 +33,12 @@ function createEnv(opts = {}) {
     logs: [],
     books: {},
     cache: {},
-    externalWrites: []
+    externalWrites: [],
+    mopWrites: []
   };
 
   function makeSheet(name) {
-    const sh = { name, cells: [], formats: {}, bgs: {}, max: 1000, maxCols: 26, frozen: 0, external: false };
+    const sh = { name, cells: [], formats: {}, bgs: {}, lists: {}, max: 1000, maxCols: 26, frozen: 0, external: false };
     const mark = (what) => { if (sh.external) env.externalWrites.push(sh.name + " " + what); };
     sh.api = {
       getName: () => sh.name,
@@ -112,7 +113,37 @@ function createEnv(opts = {}) {
             mark("setNumberFormat");
             for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) sh.formats[(r + i) + ":" + (c + j)] = f;
           },
-          setFontWeight: () => { mark("setFontWeight"); }
+          setFontWeight: () => { mark("setFontWeight"); },
+          getDataValidations: () => {
+            const out = [];
+            for (let i = 0; i < nr; i++) {
+              const row = [];
+              for (let j = 0; j < nc; j++) {
+                const list = sh.lists[(r + i) + ":" + (c + j)];
+                if (!list) row.push(null);
+                else row.push({
+                  getCriteriaType: () => sandbox.SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST,
+                  getCriteriaValues: () => [list.slice(), true]
+                });
+              }
+              out.push(row);
+            }
+            return out;
+          },
+          getDataValidation: () => {
+            const list = sh.lists[r + ":" + c];
+            if (!list || nr !== 1 || nc !== 1) return null;
+            return {
+              getCriteriaType: () => sandbox.SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST,
+              getCriteriaValues: () => [list.slice(), true]
+            };
+          },
+          setValue: (v) => {
+            mark("setValue");
+            env.mopWrites.push({ sheet: sh.name, row: r, col: c, value: v });
+            sh.cells[r - 1] = sh.cells[r - 1] || [];
+            sh.cells[r - 1][c - 1] = v;
+          }
         };
         return range;
       }
@@ -196,6 +227,7 @@ function createEnv(opts = {}) {
     },
     HtmlService: { createHtmlOutput: (html) => { const o = { html, setWidth() { return o; }, setHeight() { return o; } }; return o; } },
     SpreadsheetApp: {
+      DataValidationCriteria: { VALUE_IN_LIST: "VALUE_IN_LIST", VALUE_IN_RANGE: "VALUE_IN_RANGE" },
       getActiveSpreadsheet: () => ssApi,
       openById: (id) => {
         if (id === ssApi.getId()) return ssApi;
@@ -275,6 +307,10 @@ function createEnv(opts = {}) {
     sh.cells[r - 1] = sh.cells[r - 1] || [];
     sh.cells[r - 1][c - 1] = value;
     if (bg) sh.bgs[r + ":" + c] = bg;
+  };
+  env.setExtList = (id, name, r, c, list) => {
+    const sh = env.externalSheet(id, name);
+    sh.lists[r + ":" + c] = list.slice();
   };
   env.call = (body) => {
     const out = sandbox.doPost({ postData: { contents: JSON.stringify(body) } });

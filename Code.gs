@@ -29,7 +29,7 @@ var H_PEOPLE = ["ID", "Имя", "Роль", "Видит всех", "Редакт
 var H_ENTRIES = ["ID", "Сотрудник (ID)", "Сотрудник", "Дата", "С", "По", "Комментарий", "Создана", "Изменена", "Удалена", "Кто менял"];
 var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало", "Секция"];
 var SEC_IDS = ["k", "r"];
-var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow", "saveView"];
+var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow", "saveView", "setMop"];
 
 // Чужие книги. Подмена без правки кода: свойства SLOTS_SS_ID и MPP_SS_ID.
 var SLOTS_SS_DEFAULT = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
@@ -164,6 +164,7 @@ function route_(c, action, body) {
   if (action === "saveView") return handleSaveView_(c, body);
   if (action === "tgRefresh") return handleTgRefresh_(c, body);
   if (action === "sendSummaryNow") return handleSummaryNow_(c, body);
+  if (action === "setMop") return handleSetMop_(c, body);
   return fail_("bad_action");
 }
 
@@ -614,6 +615,14 @@ function cachePut_(key, val, sec) {
   } catch (e) {}
 }
 
+function cacheDrop_(key) {
+  try {
+    var c = CacheService.getScriptCache();
+    if (!c) return;
+    c.remove(key);
+  } catch (e) {}
+}
+
 function normName_(s) {
   return str_(s).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase().replace(/\u0451/g, "\u0435");
 }
@@ -689,6 +698,16 @@ function roSheet_(sh) {
       if (rows < 1) rows = 1;
       if (cols < 1) cols = 1;
       return sh.getRange(1, 1, rows, cols).getDisplayValues();
+    },
+    column: function (col) {
+      var rows = sh.getLastRow();
+      if (rows > EXT_VISIT_ROWS) rows = EXT_VISIT_ROWS;
+      if (rows < 1) rows = 1;
+      if (col > sh.getMaxColumns()) return { v: [], rules: [] };
+      var rg = sh.getRange(1, col, rows, 1);
+      var rules = [];
+      try { rules = rg.getDataValidations(); } catch (e) { rules = []; }
+      return { v: rg.getDisplayValues(), rules: rules };
     }
   };
 }
@@ -1320,10 +1339,9 @@ function isCancelVisit_(timeRaw, status, name) {
   return false;
 }
 
-function parseVisits_(grid, sheetYear) {
+function scanVisits_(grid, sheetYear) {
   var head = headerRow_(grid);
-  var byDay = {};
-  if (head < 0) return { byDay: byDay, grid: false };
+  if (head < 0) return { head: -1, mopCol: 0, rows: [] };
   var cols = grid[head];
   var cDate = colOf_(cols, "дата");
   var cTime = colOf_(cols, "время");
@@ -1334,6 +1352,7 @@ function parseVisits_(grid, sheetYear) {
   var cMop = colOf_(cols, "моп");
   var cSt = colOf_(cols, "статус");
   var banner = "";
+  var rows = [];
   var r;
   for (r = head + 1; r < grid.length; r++) {
     var row = grid[r];
@@ -1349,10 +1368,8 @@ function parseVisits_(grid, sheetYear) {
       continue;
     }
     var status = clip_(cellOf_(row, cSt), 40);
-    if (isCancelVisit_(timeRaw, status, name)) continue;
     var when = dateFromCell_(cellOf_(row, cDate), sheetYear);
     if (when === "") when = banner;
-    if (when === "") continue;
     var item = { t: time, name: name };
     var fmt = clip_(cellOf_(row, cFmt), 80);
     var addr = clip_(cellOf_(row, cAddr), 180);
@@ -1363,15 +1380,38 @@ function parseVisits_(grid, sheetYear) {
     if (mppt !== "") item.mppt = mppt;
     if (mop !== "") item.mop = mop;
     if (status !== "") item.st = status;
-    if (!byDay[when]) byDay[when] = [];
-    byDay[when].push(item);
+    rows.push({
+      row: r + 1,
+      when: when,
+      time: time,
+      name: name,
+      cancelled: isCancelVisit_(timeRaw, status, name),
+      item: item
+    });
+  }
+  var mopCol = 0;
+  if (cMop >= 0) mopCol = cMop + 1;
+  return { head: head, mopCol: mopCol, rows: rows };
+}
+
+function parseVisits_(grid, sheetYear) {
+  var scan = scanVisits_(grid, sheetYear);
+  var byDay = {};
+  if (scan.head < 0) return { byDay: byDay, grid: false, mopCol: 0 };
+  var i;
+  for (i = 0; i < scan.rows.length; i++) {
+    var one = scan.rows[i];
+    if (one.cancelled) continue;
+    if (one.when === "") continue;
+    if (!byDay[one.when]) byDay[one.when] = [];
+    byDay[one.when].push(one.item);
   }
   var dk;
   for (dk in byDay) {
     if (!Object.prototype.hasOwnProperty.call(byDay, dk)) continue;
     byDay[dk].sort(function (a, b) { return visitMin_(a.t) - visitMin_(b.t); });
   }
-  return { byDay: byDay, grid: true };
+  return { byDay: byDay, grid: true, mopCol: scan.mopCol };
 }
 
 function plainMonthSheet_(book, year, month) {
@@ -1384,6 +1424,67 @@ function plainMonthSheet_(book, year, month) {
     if (n === base + " " + year) return sheets[i];
   }
   return null;
+}
+
+function pushMop_(into, seen, raw) {
+  var t = clip_(raw, 24);
+  if (t === "") return;
+  if (normName_(t) === "моп") return;
+  var k = normName_(t);
+  if (seen[k]) return;
+  seen[k] = true;
+  into.push(t);
+}
+
+function mopsFromColumn_(meta) {
+  var into = [];
+  var seen = {};
+  if (!meta) return into;
+  var rules = meta.rules;
+  if (!rules) rules = [];
+  var i;
+  var j;
+  for (i = 0; i < rules.length; i++) {
+    var row = rules[i];
+    if (!row) continue;
+    for (j = 0; j < row.length; j++) {
+      var rule = row[j];
+      if (!rule) continue;
+      var type = "";
+      var args = [];
+      try { type = rule.getCriteriaType(); } catch (e1) { type = ""; }
+      try { args = rule.getCriteriaValues(); } catch (e2) { args = []; }
+      if (type === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST) {
+        var list = args[0];
+        var n;
+        if (!list) continue;
+        for (n = 0; n < list.length; n++) pushMop_(into, seen, list[n]);
+      }
+      if (type === SpreadsheetApp.DataValidationCriteria.VALUE_IN_RANGE) {
+        var rg = args[0];
+        var vals = [];
+        try { vals = rg.getDisplayValues(); } catch (e3) { vals = []; }
+        var a;
+        var b;
+        for (a = 0; a < vals.length; a++) {
+          if (!vals[a]) continue;
+          for (b = 0; b < vals[a].length; b++) pushMop_(into, seen, vals[a][b]);
+        }
+      }
+    }
+  }
+  if (into.length > 0) {
+    into.sort();
+    return into;
+  }
+  var values = meta.v;
+  if (!values) values = [];
+  for (i = 0; i < values.length; i++) {
+    if (!values[i]) continue;
+    pushMop_(into, seen, values[i][0]);
+  }
+  into.sort();
+  return into;
 }
 
 function loadVisitsMonth_(id, year, month) {
@@ -1409,7 +1510,9 @@ function loadVisitsMonth_(id, year, month) {
     var grid = sh.textGrid();
     if (usedPlain) grid = probe;
     var got = parseVisits_(grid, year);
-    parsed = { ok: true, title: sh.name(), at: nowStamp_(), byDay: got.byDay, grid: got.grid };
+    var mops = [];
+    if (got.mopCol === 37) mops = mopsFromColumn_(sh.column(37));
+    parsed = { ok: true, title: sh.name(), at: nowStamp_(), byDay: got.byDay, grid: got.grid, mops: mops, mopCol: got.mopCol };
     if (got.grid) ttl = 120;
   }
   cachePut_(key, JSON.stringify(parsed), ttl);
@@ -1424,14 +1527,19 @@ function visitsFor_(c, from, to) {
   var byDay = {};
   var sheets = [];
   var missing = [];
+  var missingMonths = [];
+  var lists = {};
   var ats = [];
   var i;
   for (i = 0; i < months.length; i++) {
     var p = loadVisitsMonth_(id, months[i].y, months[i].m);
-    if (!p.ok) missing.push(p.title);
-    else {
+    if (!p.ok) {
+      missing.push(p.title);
+      missingMonths.push(months[i].key);
+    } else {
       sheets.push(p.title);
       if (p.at) ats.push(p.at);
+      if (p.mopCol === 37) lists[months[i].key] = p.mops;
       var dkey;
       for (dkey in p.byDay) {
         if (!Object.prototype.hasOwnProperty.call(p.byDay, dkey)) continue;
@@ -1439,7 +1547,7 @@ function visitsFor_(c, from, to) {
       }
     }
   }
-  if (sheets.length === 0) return { ok: false, error: "no_sheet", sheets: [], missing: missing, byDay: {}, at: "" };
+  if (sheets.length === 0) return { ok: false, error: "no_sheet", sheets: [], missing: missing, missingMonths: missingMonths, lists: {}, byDay: {}, at: "" };
   var out = {};
   for (i = 0; i < dates.length; i++) {
     if (byDay[dates[i]]) out[dates[i]] = byDay[dates[i]];
@@ -1449,7 +1557,7 @@ function visitsFor_(c, from, to) {
     if (at === "") at = ats[i];
     else if (ats[i] < at) at = ats[i];
   }
-  return { ok: true, sheets: sheets, missing: missing, byDay: out, at: at };
+  return { ok: true, sheets: sheets, missing: missing, missingMonths: missingMonths, lists: lists, byDay: out, at: at };
 }
 
 function safeVisits_(c, from, to) {
@@ -1459,6 +1567,149 @@ function safeVisits_(c, from, to) {
     Logger.log("visits read " + errorText_(e));
     return { ok: false, error: "read", sheets: [], missing: [], byDay: {}, at: "" };
   }
+}
+
+/* Месяц берётся из даты на экране. 1 января читается лист «Январь Слоты 2027»,
+   декабрь остаётся своим листом. Триггер на 1–2 число не ставится: он не создаёт
+   лист и не должен ничего писать в таблицу КЦ. Если нового листа нет, дни этого
+   месяца помечаются отдельно, а уже открытый месяц не ломается. */
+
+function readVisitGrid_(sh) {
+  var rows = sh.getLastRow();
+  var cols = sh.getMaxColumns();
+  if (rows > EXT_VISIT_ROWS) rows = EXT_VISIT_ROWS;
+  if (cols > EXT_VISIT_COLS) cols = EXT_VISIT_COLS;
+  if (rows < 1) rows = 1;
+  if (cols < 1) cols = 1;
+  return sh.getRange(1, 1, rows, cols).getDisplayValues();
+}
+
+function sheetByMonth_(ss, year, month) {
+  var all = ss.getSheets();
+  var base = MONTH_NOM[month - 1];
+  var plain = null;
+  var slots = null;
+  var i;
+  for (i = 0; i < all.length; i++) {
+    var name = all[i].getName();
+    var info = slotsTitleInfo_(name);
+    if (info) {
+      if (info.year === year) {
+        if (info.month === month) slots = all[i];
+      }
+    }
+    var n = normName_(name);
+    if (n === base) plain = all[i];
+    if (n === base + " " + year) plain = all[i];
+  }
+  if (plain) {
+    var grid = readVisitGrid_(plain);
+    if (headerRow_(grid) >= 0) return plain;
+  }
+  return slots;
+}
+
+function canonMop_(list, raw) {
+  var want = normName_(raw);
+  var i;
+  for (i = 0; i < list.length; i++) {
+    if (normName_(list[i]) === want) return list[i];
+  }
+  return "";
+}
+
+function ruleList_(rule) {
+  if (!rule) return [];
+  var type = "";
+  var args = [];
+  try { type = rule.getCriteriaType(); } catch (e1) { type = ""; }
+  try { args = rule.getCriteriaValues(); } catch (e2) { args = []; }
+  var out = [];
+  var seen = {};
+  if (type === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST) {
+    var list = args[0];
+    var n;
+    if (list) {
+      for (n = 0; n < list.length; n++) pushMop_(out, seen, list[n]);
+    }
+  }
+  if (type === SpreadsheetApp.DataValidationCriteria.VALUE_IN_RANGE) {
+    var rg = args[0];
+    var vals = [];
+    try { vals = rg.getDisplayValues(); } catch (e3) { vals = []; }
+    var a;
+    var b;
+    for (a = 0; a < vals.length; a++) {
+      if (!vals[a]) continue;
+      for (b = 0; b < vals[a].length; b++) pushMop_(out, seen, vals[a][b]);
+    }
+  }
+  return out;
+}
+
+function handleSetMop_(c, body) {
+  if (c.sec !== "k") return fail_("no_rights");
+  if (c.u.role !== "owner") {
+    if (c.u.role !== "admin") return fail_("no_rights");
+  }
+  var date = str_(body.date);
+  if (!isDate_(date)) return fail_("bad_date");
+  var time = str_(body.time);
+  if (!/^\d{2}:\d{2}$/.test(time)) return fail_("bad_time");
+  var name = clip_(body.name, 60);
+  if (name === "") return fail_("bad_name");
+  var mopRaw = clip_(body.mop, 24);
+  if (mopRaw === "") return fail_("bad_mop");
+  if (mopRaw.charAt(0) === "=") return fail_("bad_mop");
+  var year = Number(date.slice(0, 4));
+  var month = Number(date.slice(5, 7));
+  var id = propOf_(c.props, "SLOTS_SS_ID");
+  if (id === "") id = SLOTS_SS_DEFAULT;
+  var sh = null;
+  try { sh = sheetByMonth_(SpreadsheetApp.openById(id), year, month); } catch (eOpen) { sh = null; }
+  if (!sh) return fail_("no_sheet");
+  var scan = scanVisits_(readVisitGrid_(sh), year);
+  if (scan.mopCol !== 37) return fail_("mop_col");
+  var hits = [];
+  var i;
+  for (i = 0; i < scan.rows.length; i++) {
+    var one = scan.rows[i];
+    if (one.cancelled) continue;
+    if (one.when !== date) continue;
+    if (one.time !== time) continue;
+    if (one.name !== name) continue;
+    hits.push(one);
+  }
+  if (hits.length === 0) return fail_("not_found");
+  if (hits.length > 1) return fail_("ambiguous");
+  var cell = sh.getRange(hits[0].row, 37);
+  var shown = cell.getDisplayValues();
+  var current = "";
+  if (shown) {
+    if (shown[0]) current = clip_(shown[0][0], 24);
+  }
+  var allowed = ruleList_(cell.getDataValidation());
+  if (allowed.length === 0) {
+    var col = [];
+    var seen = {};
+    for (i = 0; i < scan.rows.length; i++) {
+      if (scan.rows[i].item.mop) pushMop_(col, seen, scan.rows[i].item.mop);
+    }
+    allowed = col;
+  }
+  var canon = canonMop_(allowed, mopRaw);
+  if (canon === "") {
+    if (normName_(mopRaw) === normName_(current)) {
+      if (current !== "") canon = current;
+    }
+  }
+  if (canon === "") return fail_("bad_mop");
+  if (canon !== current) {
+    cell.setValue(canon);
+    log_(c.u.name, "изменил МОП", name, date, current, canon, "k");
+  }
+  cacheDrop_("tc_v_" + id + "_" + year + "_" + month);
+  return attachSync_(c, body, { ok: true, mop: canon });
 }
 
 

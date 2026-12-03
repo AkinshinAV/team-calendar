@@ -63,7 +63,11 @@
     no_token: "Токен бота ещё не указан в таблице",
     tg_error: "Telegram не ответил, попробуйте позже",
     bad_response: "Нет связи с таблицей",
-    network: "Нет связи"
+    network: "Нет связи",
+    bad_mop: "Такого МОП нет в списке таблицы",
+    ambiguous: "В таблице две одинаковые строки, МОП не записан",
+    mop_col: "Колонка МОП в этом листе не AK, запись остановлена",
+    no_sheet: "Листа на этот месяц ещё нет"
   };
   const errText = (code) => ERR[code] || "Ошибка: " + code;
 
@@ -524,6 +528,31 @@
       item("f", "свободен"), item("l", "Людмила"), item("t", "Татьяна"), item("b", "нельзя занимать"),
       el("span", { class: "slots-leg-note", text: "время в ячейке — замер уже стоит" }));
   }
+  function mopOptions(date, current) {
+    const key = date.slice(0, 7);
+    const base = (data.visits && data.visits.lists && data.visits.lists[key]) || [];
+    const opts = base.slice();
+    if (current && opts.indexOf(current) < 0) opts.push(current);
+    return opts;
+  }
+  async function changeMop(item, date, value, select) {
+    const prev = item.mop || "";
+    if (value === prev) return;
+    select.disabled = true;
+    const res = await post({
+      action: "setMop", withSync: true,
+      from: view.start, to: addDays(view.start, 6),
+      date: date, time: item.t, name: item.name, mop: value
+    });
+    if (!res.ok) {
+      select.value = prev;
+      select.disabled = false;
+      toast(errText(res.error));
+      return;
+    }
+    if (hasSyncPayload(res)) applyData(res);
+    else { item.mop = value; select.disabled = false; renderSlots(); }
+  }
   function renderVisits() {
     const v = data.visits;
     if (!v) return null;
@@ -531,7 +560,12 @@
     const box = el("div", { class: "visits" },
       el("div", { class: "visits-h", text: "Замеры · " + cap(DOW[dow(d)]) + ", " + dayNum(d) + " " + monLong(d) }));
     if (!v.ok) {
-      box.append(el("p", { class: "visits-empty", text: v.error === "no_sheet" ? "Листа с замерами на этот месяц нет." : "Список замеров сейчас не открылся." }));
+      box.append(el("p", { class: "visits-empty", text: v.error === "no_sheet" ? "Листа с замерами на этот месяц нет. Уже открытый месяц при этом остаётся." : "Список замеров сейчас не открылся." }));
+      return box;
+    }
+    if (v.missingMonths && v.missingMonths.indexOf(d.slice(0, 7)) >= 0) {
+      const title = (v.missing && v.missing[0]) ? v.missing[0] : "этого месяца";
+      box.append(el("p", { class: "visits-empty", text: "Листа «" + title + "» ещё нет. Дни, для которых лист есть, показываются как раньше." }));
       return box;
     }
     const list = (v.byDay && v.byDay[d]) || [];
@@ -539,15 +573,29 @@
       box.append(el("p", { class: "visits-empty", text: "На этот день замеров нет." }));
       return box;
     }
+    const editable = !!(v.lists && v.lists[d.slice(0, 7)]);
     list.forEach((item) => {
-      const meta = [item.mppt, item.mop, item.st].filter(Boolean).join(" · ");
+      const meta = [item.mppt, item.st].filter(Boolean).join(" · ");
+      let mopCtl = null;
+      if (editable) {
+        const opts = mopOptions(d, item.mop || "");
+        const sel = el("select", { "aria-label": "МОП, " + (item.name || "") });
+        if (!item.mop) sel.append(el("option", { value: "", text: "не выбран" }));
+        opts.forEach((code) => sel.append(el("option", { value: code, text: code })));
+        sel.value = item.mop || "";
+        sel.addEventListener("change", () => { if (sel.value) changeMop(item, d, sel.value, sel); });
+        mopCtl = el("label", { class: "mop-row" }, el("span", { text: "МОП" }), sel);
+      } else if (item.mop) {
+        mopCtl = el("div", { class: "visit-meta", text: "МОП " + item.mop });
+      }
       box.append(el("div", { class: "visit" },
         el("div", { class: "visit-top" },
           el("span", { class: "vt", text: item.t || "—" }),
           el("span", { class: "vn", text: item.name || "" })),
         item.fmt ? el("div", { class: "visit-fmt", text: item.fmt }) : null,
         item.addr ? el("div", { class: "visit-addr", title: item.addr, text: item.addr }) : null,
-        meta ? el("div", { class: "visit-meta", text: meta }) : null));
+        meta ? el("div", { class: "visit-meta", text: meta }) : null,
+        mopCtl));
     });
     return box;
   }
