@@ -330,6 +330,17 @@ button.li:active { background: var(--plaster); }
 .slots-leg .sw.k-b { background: #0000FF; border-color: #0000FF; }
 .slots-leg-note { color: var(--muted); }
 .slots-msg { margin: 8px 0 2px; font-size: .78rem; color: var(--muted); line-height: 1.35; }
+.visits { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.visits-h { font-size: .88rem; font-weight: 700; margin-bottom: 2px; }
+.visits-empty { margin: 4px 0 2px; font-size: .8rem; color: var(--muted); }
+.visit { padding: 7px 0; border-bottom: 1px solid var(--line-soft); }
+.visit:last-child { border-bottom: 0; padding-bottom: 2px; }
+.visit-top { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.visit-top .vt { flex: none; min-width: 46px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.visit-top .vn { font-weight: 700; min-width: 0; }
+.visit-fmt { margin-top: 2px; font-size: .82rem; }
+.visit-addr { margin-top: 2px; font-size: .78rem; color: var(--muted); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.visit-meta { margin-top: 3px; font-size: .75rem; color: var(--ink); }
 @media (max-width: 420px) {
   .slots { padding: 8px 8px 6px; border-radius: 14px; }
   .slots-title { font-size: .82rem; }
