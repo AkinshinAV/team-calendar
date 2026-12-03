@@ -250,7 +250,7 @@
     adoptHidden(res, true);
     try { localStorage.setItem(LS_CACHE, JSON.stringify(res)); } catch (e) {}
     if (first) initView();
-    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden, res.slots, res.dayOff]);
+    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden, res.slots, res.visits, res.dayOff]);
     if (sig === lastSig) return;
     lastSig = sig;
     renderAll();
@@ -524,6 +524,33 @@
       item("f", "свободен"), item("l", "Людмила"), item("t", "Татьяна"), item("b", "нельзя занимать"),
       el("span", { class: "slots-leg-note", text: "время в ячейке — замер уже стоит" }));
   }
+  function renderVisits() {
+    const v = data.visits;
+    if (!v) return null;
+    const d = view.date;
+    const box = el("div", { class: "visits" },
+      el("div", { class: "visits-h", text: "Замеры · " + cap(DOW[dow(d)]) + ", " + dayNum(d) + " " + monLong(d) }));
+    if (!v.ok) {
+      box.append(el("p", { class: "visits-empty", text: v.error === "no_sheet" ? "Листа с замерами на этот месяц нет." : "Список замеров сейчас не открылся." }));
+      return box;
+    }
+    const list = (v.byDay && v.byDay[d]) || [];
+    if (!list.length) {
+      box.append(el("p", { class: "visits-empty", text: "На этот день замеров нет." }));
+      return box;
+    }
+    list.forEach((item) => {
+      const meta = [item.mppt, item.mop, item.st].filter(Boolean).join(" · ");
+      box.append(el("div", { class: "visit" },
+        el("div", { class: "visit-top" },
+          el("span", { class: "vt", text: item.t || "—" }),
+          el("span", { class: "vn", text: item.name || "" })),
+        item.fmt ? el("div", { class: "visit-fmt", text: item.fmt }) : null,
+        item.addr ? el("div", { class: "visit-addr", title: item.addr, text: item.addr }) : null,
+        meta ? el("div", { class: "visit-meta", text: meta }) : null));
+    });
+    return box;
+  }
   function renderSlots() {
     const host = $("#slotsHost");
     if (!host) return;
@@ -535,9 +562,11 @@
       el("div", { class: "slots-meta" },
         el("span", { class: "slots-ro", text: "только чтение" }),
         s.at ? el("span", { class: "slots-at", text: " · " + slotsWhen(s.at) }) : null));
-    const box = el("section", { class: "slots", "aria-label": "Слоты КЦ, только чтение" }, head);
+    const box = el("section", { class: "slots", "aria-label": "Слоты КЦ и замеры, только чтение" }, head);
     if (!s.ok) {
       box.append(el("p", { class: "slots-msg", text: slotsFailText(s) }));
+      const visits = renderVisits();
+      if (visits) box.append(visits);
       host.replaceChildren(box);
       return;
     }
@@ -562,6 +591,8 @@
     box.append(slotsLegend());
     const foot = slotsFoot(s);
     if (foot) box.append(el("p", { class: "slots-msg", text: foot }));
+    const visits = renderVisits();
+    if (visits) box.append(visits);
     host.replaceChildren(box);
   }
 

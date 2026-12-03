@@ -770,4 +770,96 @@ console.log("Слоты КЦ и выходной из графика МПП");
   });
 }
 
+console.log("Замеры КЦ за выбранный день");
+{
+  const SLOTS = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
+  const e = createEnv({ now: "2026-12-02T09:00:00Z" });
+  const { ownerKey } = e.setup();
+  const mgr = e.call({ action: "addPerson", key: ownerKey, name: "Иван", role: "manager" });
+  const sheet = "Декабрь Слоты 2026";
+  const head = ["Дата", "Время", "Имя", "Телефон", "Формат встречи", "Адрес", "МППТ", "МОП", "Статус"];
+  head.forEach((h, i) => e.putExt(SLOTS, sheet, 10, i + 1, h));
+  const ban = (row, day) => {
+    e.putExt(SLOTS, sheet, row, 11, String(day));
+    e.putExt(SLOTS, sheet, row, 12, "декабрь");
+    e.putExt(SLOTS, sheet, row, 13, "2026 г.");
+  };
+  ban(11, 2);
+  e.putExt(SLOTS, sheet, 12, 1, "02.12");
+  e.putExt(SLOTS, sheet, 12, 2, "11.00");
+  e.putExt(SLOTS, sheet, 12, 3, "ЕЛЕНА");
+  e.putExt(SLOTS, sheet, 12, 4, "79031825440");
+  e.putExt(SLOTS, sheet, 12, 5, "Выезд");
+  e.putExt(SLOTS, sheet, 12, 6, "Зеленоград, ул. Логвиненко, д. 1820");
+  e.putExt(SLOTS, sheet, 12, 7, "Татьяна");
+  e.putExt(SLOTS, sheet, 12, 8, "ПАА");
+  e.putExt(SLOTS, sheet, 12, 9, "Встреча проведена");
+  e.putExt(SLOTS, sheet, 13, 1, "02.12");
+  e.putExt(SLOTS, sheet, 13, 2, "11.00   ОТМЕНА  КЛИЕНТОМ");
+  e.putExt(SLOTS, sheet, 13, 3, "ТАТЬЯНА ВЛАДИМИР");
+  e.putExt(SLOTS, sheet, 13, 4, "79137591963");
+  e.putExt(SLOTS, sheet, 14, 2, "18.30");
+  e.putExt(SLOTS, sheet, 14, 3, "Владимир");
+  e.putExt(SLOTS, sheet, 14, 4, "79152976696");
+  e.putExt(SLOTS, sheet, 14, 5, "Выезд");
+  e.putExt(SLOTS, sheet, 14, 6, "Реутов, ул. Комсомольская, д. 3");
+  e.putExt(SLOTS, sheet, 14, 7, "Людмила");
+  e.putExt(SLOTS, sheet, 14, 8, "БГВ");
+  ban(15, 3);
+  e.putExt(SLOTS, sheet, 16, 2, "11.30");
+  e.putExt(SLOTS, sheet, 16, 3, "Валерия");
+  e.putExt(SLOTS, sheet, 16, 5, "Выезд");
+  e.putExt(SLOTS, sheet, 16, 6, "Видное, ул. Черняховского, д. 38");
+  e.putExt(SLOTS, sheet, 16, 7, "Людмила");
+  e.putExt(SLOTS, sheet, 17, 1, "04.12");
+  e.putExt(SLOTS, sheet, 17, 2, "14.00");
+  e.putExt(SLOTS, sheet, 17, 3, "Мария");
+  e.putExt(SLOTS, sheet, 17, 9, "Отмена");
+  const syncR = (key, from, to) => e.call({ action: "sync", key, from, to });
+  t("замеры дня: шапка задаёт пустую дату, отмена и телефон не попадают на сайт", () => {
+    const r = syncR(ownerKey, "2026-12-02", "2026-12-04");
+    assert.equal(r.ok, true);
+    assert.equal(r.visits.ok, true);
+    assert.deepEqual(r.visits.sheets, ["Декабрь Слоты 2026"]);
+    const d2 = r.visits.byDay["2026-12-02"];
+    assert.deepEqual(d2.map((x) => x.name), ["ЕЛЕНА", "Владимир"]);
+    assert.equal(d2[0].t, "11:00");
+    assert.equal(d2[0].fmt, "Выезд");
+    assert.equal(d2[0].mppt, "Татьяна");
+    assert.equal(d2[0].mop, "ПАА");
+    assert.equal(d2[0].st, "Встреча проведена");
+    assert.equal(d2[1].t, "18:30");
+    assert.deepEqual(r.visits.byDay["2026-12-03"].map((x) => x.name), ["Валерия"]);
+    assert.equal(r.visits.byDay["2026-12-04"], undefined);
+    const raw = JSON.stringify(r.visits);
+    assert.equal(raw.includes("7903"), false);
+    assert.equal(raw.includes("7913"), false);
+    assert.equal(raw.includes("7915"), false);
+    assert.equal(/отмена/i.test(raw), false);
+    assert.equal(e.externalWrites.length, 0);
+  });
+  t("список замеров зависит от запрошенного дня; менеджер его не получает", () => {
+    const only3 = syncR(ownerKey, "2026-12-03", "2026-12-03");
+    assert.deepEqual(Object.keys(only3.visits.byDay), ["2026-12-03"]);
+    const m = syncR(e.keyOf(mgr.id), "2026-12-02", "2026-12-03");
+    assert.equal(m.visits, undefined);
+    const rep = e.call({ action: "sync", key: ownerKey, sec: "r", from: "2026-12-02", to: "2026-12-03" });
+    assert.equal(rep.visits, undefined);
+  });
+  t("лист с именем месяца важнее списка на листе слотов, если в нём есть шапка", () => {
+    const plain = "декабрь";
+    ["Дата", "Время", "Имя"].forEach((h, i) => e.putExt(SLOTS, plain, 1, i + 1, h));
+    e.putExt(SLOTS, plain, 2, 11, "2");
+    e.putExt(SLOTS, plain, 2, 12, "декабрь");
+    e.putExt(SLOTS, plain, 2, 13, "2026 г.");
+    e.putExt(SLOTS, plain, 3, 2, "12.00");
+    e.putExt(SLOTS, plain, 3, 3, "Особый");
+    e.cache = {};
+    const r = syncR(ownerKey, "2026-12-02", "2026-12-02");
+    assert.deepEqual(r.visits.sheets, ["декабрь"]);
+    assert.deepEqual(r.visits.byDay["2026-12-02"].map((x) => x.name), ["Особый"]);
+    assert.equal(e.externalWrites.length, 0);
+  });
+}
+
 console.log("\nПройдено проверок: " + passed + (process.exitCode ? " (есть ошибки)" : ""));
