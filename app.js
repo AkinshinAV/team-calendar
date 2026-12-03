@@ -412,7 +412,7 @@
       type: "button", class: "view-filter-btn", id: "viewFilterBtn",
       "aria-expanded": viewMenuOpen ? "true" : "false", "aria-haspopup": "true",
       onclick: (ev) => { ev.stopPropagation(); viewMenuOpen = !viewMenuOpen; renderViewFilter(); }
-    }, el("span", { text: vis === all.length ? "Все сотрудники" : "Показаны " + vis + " из " + all.length }),
+    }, el("span", { text: vis === all.length ? "Кого показать" : "Показаны " + vis + " из " + all.length }),
       el("span", { class: "muted", text: viewMenuOpen ? "▴" : "▾" }));
     box.replaceChildren(btn);
     if (!viewMenuOpen) return;
@@ -506,10 +506,16 @@
     return "Таблица слотов сейчас не открылась. Это не значит, что время свободно.";
   }
   function slotsFoot(s) {
-    const bits = [];
-    if (s.missing && s.missing.length) bits.push("Нет листа " + s.missing.map((n) => "«" + n + "»").join(", ") + ".");
-    if ((s.days || []).some((d) => d.miss)) bits.push("Серые клетки — нет данных, это не «свободно».");
-    return bits.join(" ");
+    if ((s.days || []).some((d) => d.miss)) return "Серые клетки — нет данных, это не «свободно».";
+    return "";
+  }
+  function renderKcNotes() {
+    const notes = [];
+    const add = (arr) => { if (!arr) return; arr.forEach((t) => { if (t && notes.indexOf(t) < 0) notes.push(t); }); };
+    if (data.slots) add(data.slots.notes);
+    if (data.visits) add(data.visits.notes);
+    if (!notes.length) return null;
+    return el("div", { class: "kc-notes" }, ...notes.map((t) => el("p", { text: t })));
   }
   function slotCellEl(cell, edge) {
     const k = cell && cell.k ? cell.k : "m";
@@ -550,6 +556,7 @@
       toast(errText(res.error));
       return;
     }
+    if (res.validation) toast("Записано. В списке ячейки AK этого кода нет, таблица может пометить ячейку.");
     if (hasSyncPayload(res)) applyData(res);
     else { item.mop = value; select.disabled = false; renderSlots(); }
   }
@@ -560,7 +567,10 @@
     const box = el("div", { class: "visits" },
       el("div", { class: "visits-h", text: "Замеры · " + cap(DOW[dow(d)]) + ", " + dayNum(d) + " " + monLong(d) }));
     if (!v.ok) {
-      box.append(el("p", { class: "visits-empty", text: v.error === "no_sheet" ? "Листа с замерами на этот месяц нет. Уже открытый месяц при этом остаётся." : "Список замеров сейчас не открылся." }));
+      let msg = "Список замеров сейчас не открылся.";
+      if (v.error === "no_sheet") msg = "Листа с замерами на этот месяц нет. Уже открытый месяц при этом остаётся.";
+      if (v.error === "ambiguous") msg = "Несколько похожих листов, список не выбран.";
+      box.append(el("p", { class: "visits-empty", text: msg }));
       return box;
     }
     if (v.missingMonths && v.missingMonths.indexOf(d.slice(0, 7)) >= 0) {
@@ -574,28 +584,30 @@
       return box;
     }
     const editable = !!(v.lists && v.lists[d.slice(0, 7)]);
+    box.append(el("div", { class: "vhead" },
+      el("span", { text: "Время" }), el("span", { text: "Имя" }), el("span", { text: "Формат" }),
+      el("span", { text: "Адрес" }), el("span", { text: "МППТ" }), el("span", { text: "Статус" }), el("span", { text: "МОП" })));
     list.forEach((item) => {
-      const meta = [item.mppt, item.st].filter(Boolean).join(" · ");
-      let mopCtl = null;
+      let mopCtl = el("span", { class: "vmop", text: item.mop || "—" });
       if (editable) {
         const opts = mopOptions(d, item.mop || "");
         const sel = el("select", { "aria-label": "МОП, " + (item.name || "") });
-        if (!item.mop) sel.append(el("option", { value: "", text: "не выбран" }));
+        if (!item.mop) sel.append(el("option", { value: "", text: "—" }));
         opts.forEach((code) => sel.append(el("option", { value: code, text: code })));
         sel.value = item.mop || "";
         sel.addEventListener("change", () => { if (sel.value) changeMop(item, d, sel.value, sel); });
-        mopCtl = el("label", { class: "mop-row" }, el("span", { text: "МОП" }), sel);
-      } else if (item.mop) {
-        mopCtl = el("div", { class: "visit-meta", text: "МОП " + item.mop });
+        mopCtl = sel;
       }
-      box.append(el("div", { class: "visit" },
-        el("div", { class: "visit-top" },
-          el("span", { class: "vt", text: item.t || "—" }),
-          el("span", { class: "vn", text: item.name || "" })),
-        item.fmt ? el("div", { class: "visit-fmt", text: item.fmt }) : null,
-        item.addr ? el("div", { class: "visit-addr", title: item.addr, text: item.addr }) : null,
-        meta ? el("div", { class: "visit-meta", text: meta }) : null,
-        mopCtl));
+      const sub = [item.fmt, item.addr, item.mppt, item.st].filter(Boolean).join(" · ");
+      box.append(el("div", { class: "vrow" },
+        el("span", { class: "vt", text: item.t || "—" }),
+        el("span", { class: "vn", text: item.name || "" }),
+        el("span", { class: "vf", text: item.fmt || "" }),
+        el("span", { class: "va", title: item.addr || "", text: item.addr || "" }),
+        el("span", { class: "vm", text: item.mppt || "" }),
+        el("span", { class: "vs", text: item.st || "" }),
+        mopCtl,
+        sub ? el("span", { class: "sub", text: sub }) : null));
     });
     return box;
   }
@@ -610,7 +622,9 @@
       el("div", { class: "slots-meta" },
         el("span", { class: "slots-ro", text: "только чтение" }),
         s.at ? el("span", { class: "slots-at", text: " · " + slotsWhen(s.at) }) : null));
-    const box = el("section", { class: "slots", "aria-label": "Слоты КЦ и замеры, только чтение" }, head);
+    const box = el("section", { class: "slots", "aria-label": "Слоты КЦ и замеры" }, head);
+    const notes = renderKcNotes();
+    if (notes) box.append(notes);
     if (!s.ok) {
       box.append(el("p", { class: "slots-msg", text: slotsFailText(s) }));
       const visits = renderVisits();

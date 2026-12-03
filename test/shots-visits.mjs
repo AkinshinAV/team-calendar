@@ -18,8 +18,6 @@ const mark = `(() => {
   };
   const s = document.querySelector(".slots");
   if (s && !s.querySelector(":scope > .mock-tag")) s.prepend(note());
-  const v = document.querySelector(".visits");
-  if (v && !v.querySelector(".mock-tag")) v.prepend(note());
 })()`;
 const openAll = async (pg, key) => {
   await pg.goto(link(key)); await pg.sleep(1600);
@@ -49,15 +47,18 @@ try {
   if (day2.title.indexOf("2 декабря") < 0) fail("заголовок не на 2 декабря: " + day2.title);
   if (day2.names.join(",") !== "Елена,Владимир") fail("на 2 декабря не те имена: " + day2.names.join(","));
   if (/7903|7913|7915|7977|ОТМЕНА|отмена/.test(day2.text)) fail("телефон или отмена попали на экран");
-  const opts = await pg.eval(`[...document.querySelectorAll('.visit select')].map(s => ({ v: s.value, o: [...s.options].map(x => x.value) }))`);
+  const opts = await pg.eval(`[...document.querySelectorAll('.vrow select')].map(s => ({ v: s.value, o: [...s.options].map(x => x.value) }))`);
   console.log("mop", JSON.stringify(opts));
   if (!opts.length || opts[0].v !== "ПАА") fail("у Елены не выбран ПАА");
-  if (!opts[0].o.includes("ЛДА") || !opts[0].o.includes("БГВ")) fail("в списке нет кодов из колонки AK");
+  if (opts[0].o.includes("ЛДА")) fail("ЛДА не должна быть в списке дизайнеров");
+  if (!opts[0].o.includes("БГВ") || !opts[0].o.includes("ПАА")) fail("нет кодов дизайнеров");
+  const twins = await pg.eval(`[...document.querySelectorAll('#personSel option:checked, #viewFilterBtn')].map(n => n.textContent.trim()).join('|')`);
+  if (twins.split("|").filter((t) => t === "Все сотрудники").length > 1) fail("два списка «Все сотрудники»");
   await pg.eval(mark);
   await pg.shot(out + "/visits-desktop.png");
-  await pg.eval(`(() => { const s = document.querySelector('.visit select'); s.value = 'БГВ'; s.dispatchEvent(new Event('change')); })()`);
+  await pg.eval(`(() => { const s = document.querySelector('.vrow select'); s.value = 'БГВ'; s.dispatchEvent(new Event('change')); })()`);
   await pg.sleep(900);
-  const wrote = await pg.eval(`document.querySelector('.visit select') && document.querySelector('.visit select').value`);
+  const wrote = await pg.eval(`document.querySelector('.vrow select') && document.querySelector('.vrow select').value`);
   if (wrote !== "БГВ") fail("смена МОП не сохранилась: " + wrote);
   await clickDay(pg, 3);
   let day3 = await pg.eval(visitState);
