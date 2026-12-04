@@ -379,3 +379,25 @@ button.li:active { background: var(--plaster); }
 @media (min-width: 900px) {
   .slots-at { display: block; }
 }
+
+/* мини-таблица встреч менеджера */
+.meet {
+  margin: 2px 0 8px; padding: 8px; background: var(--paper);
+  border: 1px solid var(--line); border-radius: 14px;
+}
+.meet h2 { font-size: .95rem; font-weight: 700; margin-bottom: 4px; }
+.meet-note { margin: 0 0 6px; font-size: .75rem; color: var(--muted); line-height: 1.35; }
+.meet-scroll { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
+.meet-table { border-collapse: collapse; width: 100%; min-width: 920px; font-size: .78rem; }
+.meet-table th {
+  text-align: left; font-size: .66rem; letter-spacing: .03em; text-transform: uppercase;
+  color: var(--muted); font-weight: 700; padding: 4px 6px; white-space: nowrap;
+}
+.meet-table td { padding: 4px 6px; border-top: 1px solid var(--line-soft); vertical-align: middle; }
+.meet-table input, .meet-table select {
+  width: 100%; min-height: 32px; border: 1px solid var(--line); border-radius: 8px;
+  padding: 0 6px; background: #fff;
+}
+.meet-table a { color: var(--ok); font-weight: 700; }
+.meet-ke { color: var(--muted); }
+.meet-err { color: var(--danger); font-size: .72rem; margin-top: 2px; }

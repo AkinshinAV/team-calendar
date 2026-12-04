@@ -5,9 +5,9 @@
  * Все права проверяются здесь, на сервере. Токен бота хранится только
  * в свойствах скрипта и в коде не пишется.
  *
- * Чужие таблицы (слоты КЦ и график МПП) только читаются: openById, getSheets,
- * getName, getMaxRows, getMaxColumns, getRange, getDisplayValues, getBackgrounds.
- * Запись, закраска и формат там не вызываются. Своя таблица по-прежнему пишется.
+ * Чужие таблицы (слоты КЦ и график МПП) читаются. Запись в КЦ по-прежнему
+ * только колонка AK (МОП) из уже существующего действия. Поля менеджера, статусы,
+ * привязка Telegram и журнал уведомлений пишутся в эту книгу, на новые листы.
  */
 
 var BOT_NAME = "kalendar_zanyatosti_akv_bot";
@@ -29,7 +29,18 @@ var H_PEOPLE = ["ID", "Имя", "Роль", "Видит всех", "Редакт
 var H_ENTRIES = ["ID", "Сотрудник (ID)", "Сотрудник", "Дата", "С", "По", "Комментарий", "Создана", "Изменена", "Удалена", "Кто менял"];
 var H_LOG = ["Время", "Кто", "Действие", "Кому", "Дата", "Было", "Стало", "Секция"];
 var SEC_IDS = ["k", "r"];
-var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow", "saveView", "setMop"];
+var WRITE_ACTIONS = ["save", "remove", "addPerson", "updatePerson", "removePerson", "reissue", "saveSettings", "tgRefresh", "sendSummaryNow", "saveView", "setMop", "saveMeeting", "saveStatuses"];
+var SH_MEET_STATUS = "Статусы встреч";
+var SH_MEET_FIELDS = "Поля встреч";
+var SH_MEET_BIND = "Привязки МОП";
+var SH_MEET_NOTIFY = "Журнал уведомлений";
+var SH_MEET_SNAP = "Снимок МОП";
+var H_MEET_STATUS = ["ID", "Название", "Порядок", "Активен"];
+var H_MEET_FIELDS = ["Ключ", "Сумма", "Проект", "Комментарий", "Статус", "Кто", "Когда"];
+var H_MEET_BIND = ["Код", "Имя", "ID человека", "Chat id", "Username", "Когда"];
+var H_MEET_NOTIFY = ["Ключ", "МОП", "Когда", "Chat id", "Итог"];
+var H_MEET_SNAP = ["Ключ", "МОП", "Когда"];
+var MEET_READY = "MEET_READY";
 
 // Чужие книги. Подмена без правки кода: свойства SLOTS_SS_ID и MPP_SS_ID.
 var SLOTS_SS_DEFAULT = "1RuHF-bOhLPPwrz8QpmSsg7emNfZbu047LMZ4BcamAug";
@@ -165,6 +176,8 @@ function route_(c, action, body) {
   if (action === "tgRefresh") return handleTgRefresh_(c, body);
   if (action === "sendSummaryNow") return handleSummaryNow_(c, body);
   if (action === "setMop") return handleSetMop_(c, body);
+  if (action === "saveMeeting") return handleSaveMeeting_(c, body);
+  if (action === "saveStatuses") return handleSaveStatuses_(c, body);
   return fail_("bad_action");
 }
 
@@ -546,6 +559,9 @@ function attachSync_(c, body, res) {
   if (s.slots) res.slots = s.slots;
   if (s.visits) res.visits = s.visits;
   if (s.dayOff) res.dayOff = s.dayOff;
+  if (s.meetings) res.meetings = s.meetings;
+  if (s.meetStatuses) res.meetStatuses = s.meetStatuses;
+  if (s.mops) res.mops = s.mops;
   return res;
 }
 
@@ -695,6 +711,15 @@ function roSheet_(sh) {
       var cols = sh.getMaxColumns();
       if (rows > EXT_VISIT_ROWS) rows = EXT_VISIT_ROWS;
       if (cols > EXT_VISIT_COLS) cols = EXT_VISIT_COLS;
+      if (rows < 1) rows = 1;
+      if (cols < 1) cols = 1;
+      return sh.getRange(1, 1, rows, cols).getDisplayValues();
+    },
+    meetGrid: function () {
+      var rows = sh.getLastRow();
+      var cols = sh.getMaxColumns();
+      if (rows > 900) rows = 900;
+      if (cols > 48) cols = 48;
       if (rows < 1) rows = 1;
       if (cols < 1) cols = 1;
       return sh.getRange(1, 1, rows, cols).getDisplayValues();
@@ -1804,6 +1829,7 @@ function handleSetMop_(c, body) {
     log_(c.u.name, "изменил МОП", name, date, current, canon, "k");
   }
   cacheDrop_("tc_v_" + id + "_" + year + "_" + month);
+  cacheDrop_("tc_mt_" + id + "_" + year + "_" + month);
   var res = { ok: true, mop: canon };
   if (outside) res.validation = true;
   return attachSync_(c, body, res);
@@ -1882,6 +1908,18 @@ function handleSync_(c, body) {
       }
     }
   }
+  if (c.sec === "k") {
+    var showMeet = false;
+    if (c.u.role === "manager") showMeet = true;
+    else if (bindByPerson_(c.u.id)) showMeet = true;
+    if (showMeet) res.meetings = safeMeetings_(c);
+  }
+  if (c.P.owner) {
+    res.mops = designerPairs_(c.props);
+    res.meetStatuses = statusPayload_(true);
+  } else if (c.u.role === "admin") {
+    res.meetStatuses = statusPayload_(true);
+  }
   return res;
 }
 
@@ -1946,14 +1984,22 @@ function tgStatus_(c, chats, p) {
 function manageList_(c) {
   var out = [];
   var chats = chatMap_(c.props);
+  var binds = [];
+  if (c.P.owner) binds = loadBinds_();
   for (var i = 0; i < c.people.length; i++) {
     var p = c.people[i];
     if (!p.active) continue;
     if (c.P.owner) {
+      var b = null;
+      var bi;
+      for (bi = 0; bi < binds.length; bi++) {
+        if (binds[bi].person === p.id) b = binds[bi];
+      }
       out.push({
         id: p.id, name: p.name, role: p.role,
         seeAll: p.seeAll, editAll: p.editAll, archive: p.archive, addMgr: p.addMgr,
-        tg: p.tg, tgStatus: tgStatus_(c, chats, p), summary: p.summary, ci: p.ci, sec: p.sec
+        tg: p.tg, tgStatus: tgStatus_(c, chats, p), summary: p.summary, ci: p.ci, sec: p.sec,
+        mop: b ? b.code : "", mopName: b ? b.name : ""
       });
     } else if (c.P.addMgr) {
       if (p.role === "manager") {
@@ -2178,6 +2224,11 @@ function handleUpdatePerson_(c, body) {
   var p = c.byId[String(body.id)];
   if (!p) return fail_("bad_person");
   if (!p.active) return fail_("bad_person");
+  var mopPlan = null;
+  if (body.mop !== undefined) {
+    mopPlan = lookupMop_(c.props, body.mop);
+    if (mopPlan.error) return fail_(mopPlan.error);
+  }
   var before = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет") + ", секция: " + secLabel_(p.sec);
 
   if (body.name !== undefined) {
@@ -2222,6 +2273,7 @@ function handleUpdatePerson_(c, body) {
   savePerson_(p);
   var after = p.name + ", " + roleText_(p) + ", " + permsText_(p) + ", tg: " + (p.tg === "" ? "—" : "@" + p.tg) + ", сводка: " + (p.summary ? "да" : "нет") + ", секция: " + secLabel_(p.sec);
   if (after !== before) log_(c.u.name, "изменил человека", p.name, "", before, after, secLabel_(p.sec));
+  if (mopPlan) writePersonMop_(c, p, mopPlan);
   return { ok: true };
 }
 
@@ -2334,12 +2386,16 @@ function pollTelegram_() {
       if (!msg.chat) continue;
       if (msg.chat.type !== "private") continue;
       if (!msg.from) continue;
-      if (!msg.from.username) continue;
-      var uname = String(msg.from.username).toLowerCase();
-      if (map[uname] !== String(msg.chat.id)) {
-        map[uname] = String(msg.chat.id);
-        found.push(uname);
+      if (msg.from.username) {
+        var uname = String(msg.from.username).toLowerCase();
+        if (map[uname] !== String(msg.chat.id)) {
+          map[uname] = String(msg.chat.id);
+          found.push(uname);
+        }
       }
+      var text = "";
+      if (msg.text) text = str_(msg.text);
+      try { routeTg_(props, msg, text); } catch (eTg) { Logger.log("tg route " + errorText_(eTg)); }
     }
     if (list.length < 100) break;
   }
@@ -2524,9 +2580,1257 @@ function installTriggers_() {
     var fn = all[i].getHandlerFunction();
     if (fn === "sendDailySummary") ScriptApp.deleteTrigger(all[i]);
     if (fn === "collectTelegram") ScriptApp.deleteTrigger(all[i]);
+    if (fn === "checkMeasureAssign") ScriptApp.deleteTrigger(all[i]);
   }
   ScriptApp.newTrigger("sendDailySummary").timeBased().everyDays(1).atHour(h).nearMinute(mi).create();
   ScriptApp.newTrigger("collectTelegram").timeBased().everyMinutes(10).create();
+  ScriptApp.newTrigger("checkMeasureAssign").timeBased().everyMinutes(5).create();
+}
+
+/* ---------- встречи менеджера: читаем КЦ, пишем только свою книгу ---------- */
+/* Назначение — это смена пустой ячейки МОП на код. Смена кода на другой код
+   уведомление не шлёт: встреча просто переходит к новому менеджеру.
+   Первая проверка запоминает текущие коды и никому не пишет.
+   Повторная проверка то же состояние второй раз не отправляет. */
+
+function slotsId_(props) {
+  var id = propOf_(props, "SLOTS_SS_ID");
+  if (id === "") id = SLOTS_SS_DEFAULT;
+  return id;
+}
+
+function ensureMeetSheets_() {
+  var ss = ss_();
+  if (!ss.getSheetByName(SH_MEET_STATUS)) ensureSheet_(ss, SH_MEET_STATUS, H_MEET_STATUS);
+  if (!ss.getSheetByName(SH_MEET_FIELDS)) ensureSheet_(ss, SH_MEET_FIELDS, H_MEET_FIELDS);
+  if (!ss.getSheetByName(SH_MEET_BIND)) ensureSheet_(ss, SH_MEET_BIND, H_MEET_BIND);
+  if (!ss.getSheetByName(SH_MEET_NOTIFY)) ensureSheet_(ss, SH_MEET_NOTIFY, H_MEET_NOTIFY);
+  if (!ss.getSheetByName(SH_MEET_SNAP)) ensureSheet_(ss, SH_MEET_SNAP, H_MEET_SNAP);
+}
+
+function seedStatuses_() {
+  ensureMeetSheets_();
+  var sh = ss_().getSheetByName(SH_MEET_STATUS);
+  var rows = readRows_(sh, 4);
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (str_(rows[i][0]) !== "") return;
+  }
+  var names = ["встреча проведена", "назначен ШУ", "подписан", "отказ", "дожимаем"];
+  for (i = 0; i < names.length; i++) appendRow_(sh, [newId_("s"), names[i], String(i + 1), "Да"]);
+}
+
+function loadStatuses_() {
+  ensureMeetSheets_();
+  var rows = readRows_(ss_().getSheetByName(SH_MEET_STATUS), 4);
+  var out = [];
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (str_(rows[i][0]) === "") continue;
+    out.push({ row: i + 2, id: str_(rows[i][0]), name: str_(rows[i][1]), order: str_(rows[i][2]), on: yes_(rows[i][3]) });
+  }
+  out.sort(function (a, b) {
+    var na = Number(a.order);
+    var nb = Number(b.order);
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return 0;
+  });
+  return out;
+}
+
+function statusPayload_(allFlag) {
+  seedStatuses_();
+  var all = loadStatuses_();
+  var out = [];
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (!allFlag) {
+      if (!all[i].on) continue;
+    }
+    out.push({ id: all[i].id, name: all[i].name, active: all[i].on });
+  }
+  return out;
+}
+
+function statusKnown_(id) {
+  if (id === "") return true;
+  var all = loadStatuses_();
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (all[i].id === id) return true;
+  }
+  return false;
+}
+
+function statusNameOf_(all, id) {
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (all[i].id === id) return all[i].name;
+  }
+  return "";
+}
+
+function statusByName_(name) {
+  var want = normName_(name);
+  if (want === "") return "";
+  var all = loadStatuses_();
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (!all[i].on) continue;
+    if (normName_(all[i].name) === want) return all[i].id;
+  }
+  return "";
+}
+
+function loadBinds_() {
+  ensureMeetSheets_();
+  var rows = readRows_(ss_().getSheetByName(SH_MEET_BIND), 6);
+  var out = [];
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (str_(rows[i][0]) === "") continue;
+    out.push({
+      row: i + 2,
+      code: str_(rows[i][0]),
+      name: str_(rows[i][1]),
+      person: str_(rows[i][2]),
+      chat: str_(rows[i][3]),
+      username: str_(rows[i][4]),
+      at: str_(rows[i][5])
+    });
+  }
+  return out;
+}
+
+function bindByPerson_(pid) {
+  var all = loadBinds_();
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (all[i].person === pid) return all[i];
+  }
+  return null;
+}
+
+function bindByChat_(chat) {
+  var all = loadBinds_();
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (all[i].chat === chat) return all[i];
+  }
+  return null;
+}
+
+function chatOf_(binds, code) {
+  var want = normName_(code);
+  var i;
+  for (i = 0; i < binds.length; i++) {
+    if (normName_(binds[i].code) === want) return str_(binds[i].chat);
+  }
+  return "";
+}
+
+function loadDesignerPairs_(book) {
+  var rows = bookRows_(book);
+  var hits = [];
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (isDesignerSheet_(rows[i].name)) hits.push(rows[i]);
+  }
+  if (hits.length !== 1) return { ok: false, list: [] };
+  var grid = hits[0].ref.textGrid();
+  var col = -1;
+  var head = -1;
+  var r;
+  var c;
+  for (r = 0; r < grid.length; r++) {
+    var row = grid[r];
+    if (!row) continue;
+    for (c = 0; c < row.length; c++) {
+      if (!isAbbrHead_(row[c])) continue;
+      col = c;
+      head = r;
+    }
+    if (col >= 0) break;
+  }
+  if (col < 0) return { ok: false, list: [] };
+  var nameCol = -1;
+  var header = grid[head];
+  for (c = 0; c < header.length; c++) {
+    if (normName_(header[c]).indexOf("фамил") !== -1) nameCol = c;
+  }
+  if (nameCol < 0) {
+    for (c = 0; c < header.length; c++) {
+      if (normName_(header[c]) === "имя") nameCol = c;
+    }
+  }
+  if (nameCol < 0) {
+    if (col > 0) nameCol = col - 1;
+  }
+  var list = [];
+  var seen = {};
+  for (r = head + 1; r < grid.length; r++) {
+    var code = "";
+    var name = "";
+    if (grid[r]) {
+      code = clip_(grid[r][col], 24);
+      if (nameCol >= 0) {
+        if (grid[r][nameCol] !== undefined) name = clip_(grid[r][nameCol], 60);
+      }
+    }
+    if (code === "") continue;
+    if (normName_(code) === "моп") continue;
+    var k = normName_(code);
+    if (seen[k]) continue;
+    seen[k] = true;
+    list.push({ code: code, name: name });
+  }
+  list.sort(function (a, b) {
+    if (a.code < b.code) return -1;
+    if (a.code > b.code) return 1;
+    return 0;
+  });
+  return { ok: true, list: list };
+}
+
+function designerPairs_(props) {
+  var id = slotsId_(props);
+  var key = "tc_dp_" + id;
+  var cached = cacheGet_(key);
+  if (cached !== "") {
+    try {
+      var parsed = JSON.parse(cached);
+      if (Object.prototype.toString.call(parsed) === "[object Array]") return parsed;
+    } catch (e0) {}
+  }
+  var list = [];
+  try { list = loadDesignerPairs_(extBook_(id)).list; } catch (e1) { list = []; }
+  if (!list) list = [];
+  cachePut_(key, JSON.stringify(list), 120);
+  return list;
+}
+
+function canonPair_(pairs, raw) {
+  var want = normName_(raw);
+  if (want === "") return null;
+  var i;
+  for (i = 0; i < pairs.length; i++) {
+    if (normName_(pairs[i].code) === want) return pairs[i];
+  }
+  for (i = 0; i < pairs.length; i++) {
+    if (pairs[i].name === "") continue;
+    if (normName_(pairs[i].name) === want) return pairs[i];
+  }
+  return null;
+}
+
+function lookupMop_(props, raw) {
+  var code = clip_(raw, 24);
+  if (code === "") return { clear: true, pair: null };
+  if (code.charAt(0) === "=") return { error: "bad_mop" };
+  var pair = canonPair_(designerPairs_(props), code);
+  if (!pair) return { error: "bad_mop" };
+  return { clear: false, pair: pair };
+}
+
+function writePersonMop_(c, person, plan) {
+  ensureMeetSheets_();
+  var sh = ss_().getSheetByName(SH_MEET_BIND);
+  var rows = readRows_(sh, 6);
+  var i;
+  var target = -1;
+  var changed = false;
+  for (i = 0; i < rows.length; i++) {
+    var samePerson = str_(rows[i][2]) === person.id;
+    var sameCode = false;
+    if (plan.pair) {
+      if (normName_(rows[i][0]) === normName_(plan.pair.code)) sameCode = true;
+    }
+    if (samePerson) {
+      if (!sameCode) {
+        writeRow_(sh, i + 2, [str_(rows[i][0]), str_(rows[i][1]), "", str_(rows[i][3]), str_(rows[i][4]), str_(rows[i][5])]);
+        changed = true;
+      }
+    }
+    if (sameCode) target = i;
+  }
+  if (plan.clear) {
+    if (changed) log_(c.u.name, "убрал код МОП", person.name, "", "", "", "k");
+    return;
+  }
+  var code = plan.pair.code;
+  var name = plan.pair.name;
+  if (target >= 0) {
+    if (str_(rows[target][2]) === person.id) {
+      if (str_(rows[target][0]) === code) {
+        if (!changed) return;
+      }
+    }
+    writeRow_(sh, target + 2, [code, name, person.id, str_(rows[target][3]), str_(rows[target][4]), nowStr_()]);
+  } else {
+    appendRow_(sh, [code, name, person.id, "", "", nowStr_()]);
+  }
+  log_(c.u.name, "указал код МОП", person.name, "", "", code, "k");
+}
+
+function bindChat_(pair, chat, username) {
+  ensureMeetSheets_();
+  var sh = ss_().getSheetByName(SH_MEET_BIND);
+  var rows = readRows_(sh, 6);
+  var found = -1;
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    if (str_(rows[i][3]) !== chat) continue;
+    if (normName_(rows[i][0]) === normName_(pair.code)) continue;
+    writeRow_(sh, i + 2, [str_(rows[i][0]), str_(rows[i][1]), str_(rows[i][2]), "", str_(rows[i][4]), str_(rows[i][5])]);
+  }
+  for (i = 0; i < rows.length; i++) {
+    if (normName_(rows[i][0]) === normName_(pair.code)) found = i;
+  }
+  if (found >= 0) {
+    writeRow_(sh, found + 2, [pair.code, pair.name, str_(rows[found][2]), chat, username, nowStr_()]);
+  } else {
+    appendRow_(sh, [pair.code, pair.name, "", chat, username, nowStr_()]);
+  }
+}
+
+function slotsYearMonth_(name) {
+  var k = sheetKey_(name);
+  if (k.indexOf("исходник") !== -1) return null;
+  if (k.indexOf("слоты") < 0) return null;
+  var ym = /(20\d{2})/.exec(k);
+  if (!ym) return null;
+  var year = Number(ym[1]);
+  var month = 0;
+  var i;
+  for (i = 0; i < MONTH_NOM.length; i++) {
+    if (k.indexOf(MONTH_NOM[i]) !== -1) month = i + 1;
+  }
+  if (!month) return null;
+  return { year: year, month: month };
+}
+
+function listSlotMonths_(book) {
+  var rows = bookRows_(book);
+  var grouped = {};
+  var order = [];
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var info = slotsYearMonth_(rows[i].name);
+    if (!info) continue;
+    var key = String(info.year) + "-" + two_(info.month);
+    if (!grouped[key]) {
+      grouped[key] = [];
+      order.push(key);
+    }
+    grouped[key].push({ name: rows[i].name, ref: rows[i].ref, year: info.year, month: info.month });
+  }
+  var out = [];
+  for (i = 0; i < order.length; i++) {
+    var hits = grouped[order[i]];
+    if (hits.length === 1) out.push({ key: order[i], year: hits[0].year, month: hits[0].month, ref: hits[0].ref, name: hits[0].name, ambiguous: false });
+    else out.push({ key: order[i], year: hits[0].year, month: hits[0].month, ref: null, name: "", ambiguous: true });
+  }
+  return out;
+}
+
+function isCommentHead_(v) {
+  var n = normName_(v);
+  if (n.indexOf("комментар") !== -1) return true;
+  if (n.indexOf("какие акции") !== -1) return true;
+  return false;
+}
+
+function isKeHead_(v) {
+  if (normName_(v).indexOf("кэ") !== -1) return true;
+  return false;
+}
+
+function headerLabel_(v) {
+  var t = clip_(v, 80);
+  if (t === "") return "Комментарий";
+  return t;
+}
+
+function keepLines_(v, n) {
+  var t = str_(v).replace(/\u00a0/g, " ");
+  t = t.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ");
+  t = t.replace(/[ \t]+\n/g, "\n");
+  t = t.trim();
+  if (t.length > n) t = t.slice(0, n);
+  return t;
+}
+
+function amoOf_(v) {
+  var s = str_(v).trim();
+  var m = /leads\/detail\/(\d+)/.exec(s);
+  if (!m) return { url: "", id: "" };
+  var url = s;
+  if (url.indexOf("http://") !== 0) {
+    if (url.indexOf("https://") !== 0) url = "https://kitchencrm.amocrm.ru/leads/detail/" + m[1];
+  }
+  return { url: url, id: m[1] };
+}
+
+function keToken_(v) {
+  var t = str_(v).replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ").trim();
+  if (t.length > 24) return "";
+  if (/^КЭ\s*-?\s*\d+$/i.test(t)) return t;
+  return "";
+}
+
+function keTokenInRow_(row) {
+  if (!row) return "";
+  var i;
+  for (i = 0; i < row.length; i++) {
+    var k = keToken_(row[i]);
+    if (k !== "") return k;
+  }
+  return "";
+}
+
+function meetKey_(amoId, when, time, name, phone) {
+  if (amoId !== "") return "a" + amoId;
+  var nm = normName_(name).replace(/[^0-9a-z\u0430-\u044f]+/g, "");
+  if (nm.length > 40) nm = nm.slice(0, 40);
+  var ph = str_(phone).replace(/\D/g, "");
+  if (ph.length > 4) ph = ph.slice(ph.length - 4);
+  var tt = str_(time).replace(/:/g, "");
+  return "c" + when + "~" + tt + "~" + nm + "~" + ph;
+}
+
+function validMeetKey_(key) {
+  if (/^a\d{3,}$/.test(key)) return true;
+  if (/^c\d{4}-\d{2}-\d{2}~\d{0,4}~[0-9a-z\u0430-\u044f]{0,40}~\d{0,4}$/.test(key)) return true;
+  return false;
+}
+
+function parseMeetGrid_(grid, sheetYear, withComments) {
+  var head = headerRow_(grid);
+  if (head < 0) return { rows: [], keColumn: false };
+  var cols = grid[head];
+  var cDate = colOf_(cols, "дата");
+  var cTime = colOf_(cols, "время");
+  var cName = colOf_(cols, "имя");
+  var cPhone = colOf_(cols, "телефон");
+  var cAddr = colOf_(cols, "адрес");
+  var cMop = colOf_(cols, "моп");
+  var cSt = colOf_(cols, "статус");
+  var cLink = colOf_(cols, "ссылка");
+  var cKe = -1;
+  var cComments = [];
+  var c;
+  for (c = 0; c < cols.length; c++) {
+    if (isKeHead_(cols[c])) cKe = c;
+    if (isCommentHead_(cols[c])) cComments.push({ idx: c, label: headerLabel_(cols[c]) });
+  }
+  var banner = "";
+  var rows = [];
+  var r;
+  for (r = head + 1; r < grid.length; r++) {
+    var row = grid[r];
+    if (!row) continue;
+    var name = clip_(cellOf_(row, cName), 80);
+    var timeRaw = cellOf_(row, cTime);
+    var time = visitTime_(timeRaw);
+    if (name === "") {
+      if (clip_(timeRaw, 8) === "") {
+        var ban = bannerOf_(row);
+        if (ban) banner = ban;
+      }
+      continue;
+    }
+    var kcStatus = clip_(cellOf_(row, cSt), 40);
+    if (isCancelVisit_(timeRaw, kcStatus, name)) continue;
+    var when = dateFromCell_(cellOf_(row, cDate), sheetYear);
+    if (when === "") when = banner;
+    if (when === "") continue;
+    var phone = clip_(cellOf_(row, cPhone), 40);
+    var addr = clip_(cellOf_(row, cAddr), 300);
+    var mop = clip_(cellOf_(row, cMop), 24);
+    var amo = amoOf_(cellOf_(row, cLink));
+    var ke = "";
+    if (cKe >= 0) ke = clip_(cellOf_(row, cKe), 40);
+    if (ke === "") ke = keTokenInRow_(row);
+    var comments = [];
+    if (withComments) {
+      var ci;
+      for (ci = 0; ci < cComments.length; ci++) {
+        var text = keepLines_(cellOf_(row, cComments[ci].idx), 700);
+        if (text === "") continue;
+        comments.push({ label: cComments[ci].label, text: text });
+      }
+    }
+    rows.push({
+      key: meetKey_(amo.id, when, time, name, phone),
+      ke: ke,
+      amo: amo.url,
+      when: when,
+      time: time,
+      name: name,
+      phone: phone,
+      addr: addr,
+      mop: mop,
+      comments: comments
+    });
+  }
+  return { rows: rows, keColumn: cKe >= 0 };
+}
+
+function monthCacheKey_(id, month) {
+  return "tc_mt_" + id + "_" + month.year + "_" + month.month;
+}
+
+function readAllMeetings_(id, withComments) {
+  var book = extBook_(id);
+  var months = listSlotMonths_(book);
+  var rows = [];
+  var keColumn = false;
+  var keAny = false;
+  var notes = [];
+  var i;
+  for (i = 0; i < months.length; i++) {
+    var month = months[i];
+    if (month.ambiguous) {
+      notes.push("Несколько листов на " + month.key + ". Этот месяц пропущен.");
+      continue;
+    }
+    var part = null;
+    if (!withComments) {
+      var cached = cacheGet_(monthCacheKey_(id, month));
+      if (cached !== "") {
+        try { part = JSON.parse(cached); } catch (e0) { part = null; }
+      }
+    }
+    if (!part) {
+      part = parseMeetGrid_(month.ref.meetGrid(), month.year, withComments);
+      if (!withComments) cachePut_(monthCacheKey_(id, month), JSON.stringify(part), 120);
+    }
+    if (part.keColumn) keColumn = true;
+    var j;
+    var partRows = part.rows;
+    if (!partRows) partRows = [];
+    for (j = 0; j < partRows.length; j++) {
+      if (partRows[j].ke !== "") keAny = true;
+      rows.push(partRows[j]);
+    }
+  }
+  rows.sort(function (a, b) {
+    if (a.when < b.when) return 1;
+    if (a.when > b.when) return -1;
+    if (a.time < b.time) return 1;
+    if (a.time > b.time) return -1;
+    return 0;
+  });
+  return { rows: rows, keColumn: keColumn, keAny: keAny, notes: notes };
+}
+
+function fieldMap_() {
+  ensureMeetSheets_();
+  var rows = readRows_(ss_().getSheetByName(SH_MEET_FIELDS), 7);
+  var map = {};
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var key = str_(rows[i][0]);
+    if (key === "") continue;
+    map[key] = { row: i + 2, sum: str_(rows[i][1]), project: str_(rows[i][2]), comment: str_(rows[i][3]), status: str_(rows[i][4]) };
+  }
+  return map;
+}
+
+function writeFields_(key, sum, project, comment, status, who) {
+  ensureMeetSheets_();
+  var sh = ss_().getSheetByName(SH_MEET_FIELDS);
+  var map = fieldMap_();
+  var row = [key, sum, project, comment, status, who, nowStr_()];
+  if (map[key]) writeRow_(sh, map[key].row, row);
+  else appendRow_(sh, row);
+}
+
+function cleanUser_(v, max) {
+  var t = cleanText_(v, max);
+  if (t.charAt(0) === "=") return { error: "bad_text" };
+  return { value: t };
+}
+
+function cleanProject_(v) {
+  var t = cleanText_(v, 300);
+  if (t === "") return { error: "need_project" };
+  if (t.charAt(0) === "=") return { error: "bad_project" };
+  if (t.indexOf("https://") !== 0) {
+    if (t.indexOf("http://") !== 0) return { error: "bad_project" };
+  }
+  if (/\s/.test(t)) return { error: "bad_project" };
+  return { value: t };
+}
+
+function publicMeeting_(m, fields, statuses) {
+  var f = fields[m.key];
+  if (!f) f = { sum: "", project: "", comment: "", status: "" };
+  return {
+    key: m.key,
+    ke: m.ke,
+    amo: m.amo,
+    date: m.when,
+    time: m.time,
+    name: m.name,
+    phone: m.phone,
+    sum: f.sum,
+    project: f.project,
+    comment: f.comment,
+    status: f.status,
+    statusName: statusNameOf_(statuses, f.status)
+  };
+}
+
+function meetingsFor_(c) {
+  seedStatuses_();
+  var statuses = loadStatuses_();
+  var active = [];
+  var i;
+  for (i = 0; i < statuses.length; i++) {
+    if (statuses[i].on) active.push({ id: statuses[i].id, name: statuses[i].name });
+  }
+  var bind = bindByPerson_(c.u.id);
+  if (!bind) {
+    return {
+      ok: true, bound: false, mop: "", mopName: "",
+      note: "Код МОП не указан. Его выбирает владелец в карточке человека. В боте напишите свой код, например ПАА.",
+      keNote: "", statuses: active, rows: []
+    };
+  }
+  var cat = readAllMeetings_(slotsId_(c.props), false);
+  var fields = fieldMap_();
+  var mine = [];
+  for (i = 0; i < cat.rows.length; i++) {
+    if (normName_(cat.rows[i].mop) !== normName_(bind.code)) continue;
+    mine.push(publicMeeting_(cat.rows[i], fields, statuses));
+  }
+  var keNote = "";
+  if (!cat.keColumn) {
+    if (!cat.keAny) keNote = "В таблице КЦ нет колонки с номером КЭ и в строках замеров такого номера нет.";
+  }
+  var note = "";
+  if (cat.notes.length) note = cat.notes[0];
+  return {
+    ok: true, bound: true, mop: bind.code, mopName: bind.name,
+    note: note, keNote: keNote, statuses: active, rows: mine
+  };
+}
+
+function safeMeetings_(c) {
+  try { return meetingsFor_(c); }
+  catch (e) {
+    Logger.log("meetings " + errorText_(e));
+    return { ok: false, error: "read", bound: false, mop: "", mopName: "", note: "Список встреч сейчас не открылся.", keNote: "", statuses: [], rows: [] };
+  }
+}
+
+function meetingEditable_(c, meeting) {
+  if (c.P.owner) return true;
+  var b = bindByPerson_(c.u.id);
+  if (!b) return false;
+  if (normName_(b.code) !== normName_(meeting.mop)) return false;
+  return true;
+}
+
+function handleSaveMeeting_(c, body) {
+  var key = str_(body.meet);
+  if (!validMeetKey_(key)) return fail_("bad_key");
+  var cat;
+  try { cat = readAllMeetings_(slotsId_(c.props), false); } catch (eRead) { return fail_("read"); }
+  var meeting = null;
+  var i;
+  for (i = 0; i < cat.rows.length; i++) {
+    if (cat.rows[i].key === key) meeting = cat.rows[i];
+  }
+  if (!meeting) return fail_("not_found");
+  if (!meetingEditable_(c, meeting)) return fail_("no_rights");
+  var sumR = cleanUser_(body.sum, 40);
+  if (sumR.error) return fail_(sumR.error);
+  var pr = cleanProject_(body.project);
+  if (pr.error) return fail_(pr.error);
+  var cm = cleanUser_(body.comment, 500);
+  if (cm.error) return fail_(cm.error);
+  var st = str_(body.status);
+  if (!statusKnown_(st)) return fail_("bad_status");
+  var before = fieldMap_()[key];
+  writeFields_(key, sumR.value, pr.value, cm.value, st, c.u.name);
+  var was = "";
+  if (before) was = before.project;
+  log_(c.u.name, "заполнил встречу", meeting.name, meeting.when, was, pr.value, "k");
+  return attachSync_(c, body, { ok: true });
+}
+
+function handleSaveStatuses_(c, body) {
+  if (!c.P.owner) {
+    if (c.u.role !== "admin") return fail_("no_rights");
+  }
+  seedStatuses_();
+  var items = body.items;
+  if (!items) items = [];
+  if (Object.prototype.toString.call(items) !== "[object Array]") return fail_("bad_status");
+  var all = loadStatuses_();
+  var byId = {};
+  var i;
+  for (i = 0; i < all.length; i++) byId[all[i].id] = all[i];
+  var plan = [];
+  var seen = {};
+  var touched = {};
+  for (i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (!it) continue;
+    var id = str_(it.id);
+    var cur = byId[id];
+    if (!cur) continue;
+    var name = cleanText_(it.name, 40);
+    if (name === "") return fail_("bad_status");
+    if (name.charAt(0) === "=") return fail_("bad_status");
+    var nk = normName_(name);
+    if (seen[nk]) return fail_("bad_status");
+    seen[nk] = true;
+    touched[id] = true;
+    var on = "";
+    if (it.active === true) on = "Да";
+    plan.push({ row: cur.row, id: id, name: name, order: cur.order, on: on });
+  }
+  for (i = 0; i < all.length; i++) {
+    if (touched[all[i].id]) continue;
+    var left = normName_(all[i].name);
+    if (seen[left]) return fail_("bad_status");
+    seen[left] = true;
+  }
+  var add = cleanText_(body.add, 40);
+  if (add !== "") {
+    if (add.charAt(0) === "=") return fail_("bad_status");
+    if (seen[normName_(add)]) return fail_("bad_status");
+  }
+  var sh = ss_().getSheetByName(SH_MEET_STATUS);
+  for (i = 0; i < plan.length; i++) {
+    writeRow_(sh, plan[i].row, [plan[i].id, plan[i].name, plan[i].order, plan[i].on]);
+  }
+  if (add !== "") appendRow_(sh, [newId_("s"), add, String(all.length + 1), "Да"]);
+  log_(c.u.name, "изменил статусы встреч", "", "", "", add === "" ? "список" : add, "k");
+  return attachSync_(c, body, { ok: true });
+}
+
+function ruDate_(iso) {
+  if (!isDate_(iso)) return str_(iso);
+  return iso.slice(8, 10) + "." + iso.slice(5, 7) + "." + iso.slice(0, 4);
+}
+
+function measureText_(m) {
+  var lines = [];
+  lines.push("Замер");
+  if (m.name !== "") lines.push("Заказчик: " + m.name);
+  lines.push("Дата: " + ruDate_(m.when));
+  if (m.time === "") lines.push("Время: не указано");
+  else lines.push("Время: " + m.time);
+  if (m.addr === "") lines.push("Адрес: не указан");
+  else lines.push("Адрес: " + m.addr);
+  if (m.amo === "") lines.push("Сделка: ссылка в таблице не заполнена");
+  else lines.push("Сделка: " + m.amo);
+  var n = 0;
+  var i;
+  var comments = m.comments;
+  if (!comments) comments = [];
+  for (i = 0; i < comments.length; i++) {
+    if (comments[i].text === "") continue;
+    lines.push(comments[i].label + ": " + comments[i].text);
+    n++;
+  }
+  if (n === 0) lines.push("Комментарии: в строке нет");
+  return lines.join("\n");
+}
+
+function sendMeasure_(chat, m) {
+  var parts = splitText_(measureText_(m), 3500);
+  var i;
+  for (i = 0; i < parts.length; i++) {
+    var r = tgCall_("sendMessage", { chat_id: chat, text: parts[i] });
+    if (!r.ok) return false;
+  }
+  return true;
+}
+
+function snapMap_() {
+  ensureMeetSheets_();
+  var rows = readRows_(ss_().getSheetByName(SH_MEET_SNAP), 3);
+  var map = {};
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var key = str_(rows[i][0]);
+    if (key === "") continue;
+    map[key] = { row: i + 2, mop: clip_(rows[i][1], 24) };
+  }
+  return map;
+}
+
+function saveSnap_(map, key, mop) {
+  var sh = ss_().getSheetByName(SH_MEET_SNAP);
+  var cur = map[key];
+  if (cur) {
+    if (cur.mop === mop) return;
+    writeRow_(sh, cur.row, [key, mop, nowStr_()]);
+    cur.mop = mop;
+    return;
+  }
+  var n = appendRow_(sh, [key, mop, nowStr_()]);
+  map[key] = { row: n, mop: mop };
+}
+
+function journalMap_() {
+  ensureMeetSheets_();
+  var rows = readRows_(ss_().getSheetByName(SH_MEET_NOTIFY), 5);
+  var map = {};
+  var i;
+  for (i = 0; i < rows.length; i++) {
+    var key = str_(rows[i][0]);
+    if (key === "") continue;
+    map[key + "~" + normName_(rows[i][1])] = str_(rows[i][4]);
+  }
+  return map;
+}
+
+function noteNotify_(journals, key, mop, result, chat) {
+  if (result === "") return;
+  var jk = key + "~" + normName_(mop);
+  if (journals[jk] === result) return;
+  appendRow_(ss_().getSheetByName(SH_MEET_NOTIFY), [key, mop, nowStr_(), chat, result]);
+  journals[jk] = result;
+}
+
+function tryNotify_(m, journals, binds) {
+  var chat = chatOf_(binds, m.mop);
+  var result = "нет чата";
+  if (chat !== "") {
+    if (sendMeasure_(chat, m)) result = "отправлено";
+    else result = "ошибка";
+  }
+  noteNotify_(journals, m.key, m.mop, result, chat);
+  return result;
+}
+
+function checkMeasureAssign_() {
+  ensureMeetSheets_();
+  var props = PropertiesService.getScriptProperties();
+  var id = slotsId_(props);
+  var full = readAllMeetings_(id, true);
+  var ready = props.getProperty(MEET_READY) === "1";
+  var snaps = snapMap_();
+  var journals = journalMap_();
+  var binds = loadBinds_();
+  var sent = 0;
+  var noChat = 0;
+  var i;
+  for (i = 0; i < full.rows.length; i++) {
+    var m = full.rows[i];
+    var cur = m.mop;
+    var prev = snaps[m.key];
+    if (!ready) {
+      saveSnap_(snaps, m.key, cur);
+      continue;
+    }
+    if (!prev) {
+      saveSnap_(snaps, m.key, cur);
+      continue;
+    }
+    if (prev.mop === cur) {
+      if (cur !== "") {
+        var last = journals[m.key + "~" + normName_(cur)];
+        if (last) {
+          if (last !== "отправлено") {
+            var again = tryNotify_(m, journals, binds);
+            if (again === "отправлено") sent++;
+            if (again === "нет чата") noChat++;
+          }
+        }
+      }
+      continue;
+    }
+    var was = prev.mop;
+    saveSnap_(snaps, m.key, cur);
+    if (was === "") {
+      if (cur !== "") {
+        var result = tryNotify_(m, journals, binds);
+        if (result === "отправлено") sent++;
+        if (result === "нет чата") noChat++;
+      }
+    }
+  }
+  if (!ready) props.setProperty(MEET_READY, "1");
+  return { ok: true, baselined: !ready, sent: sent, noChat: noChat };
+}
+
+function checkMeasureAssign() {
+  var lock = LockService.getScriptLock();
+  var locked = false;
+  try {
+    lock.waitLock(25000);
+    locked = true;
+    return checkMeasureAssign_();
+  } catch (e) {
+    Logger.log("measure check " + errorText_(e));
+    return { ok: false, error: "read", sent: 0 };
+  } finally {
+    if (locked) {
+      try { lock.releaseLock(); } catch (e2) {}
+    }
+  }
+}
+
+function deliverPending_(code) {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty(MEET_READY) !== "1") return;
+  var full;
+  try { full = readAllMeetings_(slotsId_(props), true); } catch (e) { return; }
+  var snaps = snapMap_();
+  var journals = journalMap_();
+  var binds = loadBinds_();
+  var i;
+  for (i = 0; i < full.rows.length; i++) {
+    var m = full.rows[i];
+    if (normName_(m.mop) !== normName_(code)) continue;
+    var prev = snaps[m.key];
+    if (!prev) continue;
+    if (prev.mop !== m.mop) continue;
+    var last = journals[m.key + "~" + normName_(m.mop)];
+    if (!last) continue;
+    if (last === "отправлено") continue;
+    tryNotify_(m, journals, binds);
+  }
+}
+
+function tgSend_(chat, text) {
+  var parts = splitText_(text, 3500);
+  var i;
+  for (i = 0; i < parts.length; i++) tgCall_("sendMessage", { chat_id: chat, text: parts[i] });
+}
+
+function isStartText_(text) {
+  var t = str_(text).trim().toLowerCase();
+  if (t === "/start") return true;
+  if (t.indexOf("/start@") === 0) return true;
+  if (t === "старт") return true;
+  return false;
+}
+
+function isListText_(text) {
+  var t = normName_(text);
+  if (t === "/meetings") return true;
+  if (t === "встречи") return true;
+  if (t === "мои встречи") return true;
+  if (t === "замеры") return true;
+  if (t === "мои замеры") return true;
+  return false;
+}
+
+function pickerText_(pairs) {
+  var lines = [];
+  lines.push("Если вы менеджер замеров, ответьте своим кодом из таблицы КЦ.");
+  if (!pairs.length) {
+    lines.push("Список кодов сейчас не прочитался. Напишите код ещё раз чуть позже.");
+    return lines.join("\n");
+  }
+  var i;
+  for (i = 0; i < pairs.length; i++) {
+    var line = pairs[i].code;
+    if (pairs[i].name !== "") line = line + " — " + pairs[i].name;
+    lines.push(line);
+  }
+  lines.push("После этого напишите «встречи».");
+  return lines.join("\n");
+}
+
+function statusLine_() {
+  var all = loadStatuses_();
+  var names = [];
+  var i;
+  for (i = 0; i < all.length; i++) {
+    if (!all[i].on) continue;
+    names.push(all[i].name);
+  }
+  if (!names.length) return "";
+  return "Статусы: " + names.join(", ") + ".";
+}
+
+function helpText_(bind) {
+  var who = bind.code;
+  if (bind.name !== "") who = who + " (" + bind.name + ")";
+  var lines = [];
+  lines.push("Вы подключены как " + who + ".");
+  lines.push("Напишите «встречи», чтобы получить свои замеры.");
+  lines.push("Чтобы записать итог, пришлите сообщение:");
+  lines.push("1");
+  lines.push("сумма: 150000");
+  lines.push("проект: https://...");
+  lines.push("комментарий: текст");
+  lines.push("статус: дожимаем");
+  lines.push("Первая строка — номер из списка или номер сделки amo.");
+  lines.push("Ссылка на проект обязательна.");
+  var st = statusLine_();
+  if (st !== "") lines.push(st);
+  return lines.join("\n");
+}
+
+function meetingBits_(n, m, f, stName) {
+  var head = String(n) + ". " + ruDate_(m.when);
+  if (m.time !== "") head = head + " " + m.time;
+  head = head + " " + m.name;
+  var lines = [head];
+  if (m.amo !== "") lines.push("amo: " + m.amo);
+  else lines.push("amo: ссылка не заполнена");
+  if (m.phone !== "") lines.push("контакт: " + m.phone);
+  if (m.addr !== "") lines.push("адрес: " + m.addr);
+  var tail = "статус: ";
+  if (stName === "") tail = tail + "не выбран";
+  else tail = tail + stName;
+  if (f.sum !== "") tail = tail + ", сумма " + f.sum;
+  if (f.project === "") tail = tail + ", проект не указан";
+  lines.push(tail);
+  return lines.join("\n");
+}
+
+function rememberList_(chat, keys) {
+  PropertiesService.getScriptProperties().setProperty("TGL_" + chat, keys.join("\n"));
+}
+
+function rowsForCode_(code, withComments) {
+  var props = PropertiesService.getScriptProperties();
+  var cat = readAllMeetings_(slotsId_(props), withComments);
+  var out = [];
+  var i;
+  for (i = 0; i < cat.rows.length; i++) {
+    if (normName_(cat.rows[i].mop) !== normName_(code)) continue;
+    out.push(cat.rows[i]);
+  }
+  return out;
+}
+
+function sendMeetingList_(chat, bind) {
+  var rows;
+  try { rows = rowsForCode_(bind.code, false); } catch (e) {
+    tgSend_(chat, "Список замеров сейчас не открылся. Попробуйте ещё раз чуть позже.");
+    return;
+  }
+  var fields = fieldMap_();
+  var statuses = loadStatuses_();
+  if (!rows.length) {
+    tgSend_(chat, "У " + bind.code + " пока нет замеров в таблице КЦ.");
+    rememberList_(chat, []);
+    return;
+  }
+  var lines = [];
+  lines.push("Ваши встречи, " + bind.code + ".");
+  var keys = [];
+  var limit = rows.length;
+  if (limit > 40) limit = 40;
+  var i;
+  for (i = 0; i < limit; i++) {
+    var m = rows[i];
+    var f = fields[m.key];
+    if (!f) f = { sum: "", project: "", comment: "", status: "" };
+    lines.push("");
+    lines.push(meetingBits_(i + 1, m, f, statusNameOf_(statuses, f.status)));
+    keys.push(m.key);
+  }
+  if (rows.length > limit) lines.push("", "Показаны 40 последних. Остальные есть на сайте.");
+  lines.push("", "Номер первой строкой, ниже сумма, проект, комментарий и статус.");
+  var st = statusLine_();
+  if (st !== "") lines.push(st);
+  rememberList_(chat, keys);
+  tgSend_(chat, lines.join("\n"));
+}
+
+function fieldOf_(line) {
+  var p = line.indexOf(":");
+  if (p < 1) return null;
+  var lab = normName_(line.slice(0, p));
+  var val = line.slice(p + 1).trim();
+  if (lab === "сумма") return { k: "sum", v: val };
+  if (lab === "проект") return { k: "project", v: val };
+  if (lab === "комментарий") return { k: "comment", v: val };
+  if (lab === "статус") return { k: "status", v: val };
+  return null;
+}
+
+function parsePatch_(text) {
+  var lines = str_(text).split("\n");
+  var patch = {};
+  var head = "";
+  var any = false;
+  var i;
+  for (i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (line === "") continue;
+    var f = fieldOf_(line);
+    if (f) {
+      any = true;
+      patch[f.k] = f.v;
+    } else if (head === "") head = line;
+  }
+  return { head: head, patch: patch, any: any };
+}
+
+function resolveMeeting_(chat, token, rows) {
+  var t = str_(token).trim();
+  var stored = str_(PropertiesService.getScriptProperties().getProperty("TGL_" + chat));
+  var keys = [];
+  if (stored !== "") keys = stored.split("\n");
+  if (/^\d{1,2}$/.test(t)) {
+    var n = Number(t);
+    if (n >= 1) {
+      if (n <= keys.length) {
+        var want = keys[n - 1];
+        var i;
+        for (i = 0; i < rows.length; i++) {
+          if (rows[i].key === want) return rows[i];
+        }
+      }
+    }
+  }
+  var amo = amoOf_(t);
+  if (amo.id === "") {
+    if (/^\d{5,}$/.test(t)) amo = { id: t, url: "" };
+  }
+  var j;
+  for (j = 0; j < rows.length; j++) {
+    if (amo.id !== "") {
+      if (rows[j].key === "a" + amo.id) return rows[j];
+    }
+    if (rows[j].key === t) return rows[j];
+  }
+  return null;
+}
+
+function savePatch_(meeting, patch, who) {
+  var cur = fieldMap_()[meeting.key];
+  if (!cur) cur = { sum: "", project: "", comment: "", status: "" };
+  var sum = cur.sum;
+  var project = cur.project;
+  var comment = cur.comment;
+  var status = cur.status;
+  if (patch.sum !== undefined) {
+    var s = cleanUser_(patch.sum, 40);
+    if (s.error) return s.error;
+    sum = s.value;
+  }
+  if (patch.project !== undefined) {
+    var p = cleanProject_(patch.project);
+    if (p.error) return p.error;
+    project = p.value;
+  }
+  if (patch.comment !== undefined) {
+    var cmt = cleanUser_(patch.comment, 500);
+    if (cmt.error) return cmt.error;
+    comment = cmt.value;
+  }
+  if (patch.status !== undefined) {
+    if (str_(patch.status) === "") status = "";
+    else {
+      var id = statusByName_(patch.status);
+      if (id === "") return "bad_status";
+      status = id;
+    }
+  }
+  if (project === "") return "need_project";
+  writeFields_(meeting.key, sum, project, comment, status, who);
+  log_(who, "заполнил встречу", meeting.name, meeting.when, cur.project, project, "k");
+  return "";
+}
+
+function replyErr_(chat, code) {
+  if (code === "need_project") {
+    tgSend_(chat, "Нужна ссылка на проект. Она обязательна. Начните строкой «проект: https://...».");
+    return;
+  }
+  if (code === "bad_project") {
+    tgSend_(chat, "Ссылка на проект должна начинаться с https:// и быть без пробелов.");
+    return;
+  }
+  if (code === "bad_status") {
+    var st = statusLine_();
+    tgSend_(chat, "Такого статуса нет. " + st);
+    return;
+  }
+  if (code === "bad_text") {
+    tgSend_(chat, "Текст не сохранён: он похож на формулу.");
+    return;
+  }
+  tgSend_(chat, "Не удалось сохранить. Проверьте номер встречи и поля.");
+}
+
+function routeTg_(props, msg, text) {
+  if (text === "") return;
+  var chat = String(msg.chat.id);
+  var pairs = designerPairs_(props);
+  var username = "";
+  if (msg.from) {
+    if (msg.from.username) username = String(msg.from.username).toLowerCase();
+  }
+  var pair = canonPair_(pairs, text.trim());
+  if (pair) {
+    if (text.trim().indexOf("\n") < 0) {
+      bindChat_(pair, chat, username);
+      var boundNow = bindByChat_(chat);
+      if (boundNow) {
+        tgSend_(chat, helpText_(boundNow));
+        deliverPending_(boundNow.code);
+      }
+      return;
+    }
+  }
+  var bind = bindByChat_(chat);
+  if (isStartText_(text)) {
+    if (bind) tgSend_(chat, helpText_(bind));
+    else tgSend_(chat, pickerText_(pairs));
+    return;
+  }
+  if (!bind) return;
+  if (isListText_(text)) {
+    sendMeetingList_(chat, bind);
+    return;
+  }
+  var parsed = parsePatch_(text);
+  var rows;
+  try { rows = rowsForCode_(bind.code, false); } catch (eRows) {
+    tgSend_(chat, "Список замеров сейчас не открылся.");
+    return;
+  }
+  if (!parsed.any) {
+    var one = resolveMeeting_(chat, text.trim(), rows);
+    if (!one) {
+      tgSend_(chat, "Напишите «встречи» или пришлите номер встречи и поля.");
+      return;
+    }
+    var fields = fieldMap_();
+    var statuses = loadStatuses_();
+    var f = fields[one.key];
+    if (!f) f = { sum: "", project: "", comment: "", status: "" };
+    rememberList_(chat, [one.key]);
+    tgSend_(chat, meetingBits_(1, one, f, statusNameOf_(statuses, f.status)) + "\n\nЭто встреча 1. Пришлите поля следом.");
+    return;
+  }
+  if (parsed.head === "") {
+    tgSend_(chat, "Первой строкой напишите номер из списка или номер сделки.");
+    return;
+  }
+  var meeting = resolveMeeting_(chat, parsed.head, rows);
+  if (!meeting) {
+    tgSend_(chat, "Встреча не найдена среди ваших замеров. Напишите «встречи».");
+    return;
+  }
+  var err = savePatch_(meeting, parsed.patch, bind.code);
+  if (err !== "") {
+    replyErr_(chat, err);
+    return;
+  }
+  tgSend_(chat, "Сохранено: " + meeting.name + ", " + ruDate_(meeting.when) + ".");
+}
+
+function enableMeasureCheck() {
+  installTriggers_();
+  say_("Проверка замеров включена. Таблица КЦ читается примерно раз в 5 минут. Первая проверка только запоминает, кто уже указан, и никому не пишет. Дальше сообщение уходит, когда ячейка менеджера была пустой и в ней появилось имя. Смена менеджера на другого сообщение не шлёт. Новое развёртывание создавать не нужно.");
 }
 
 /* ---------- меню и первичная настройка ---------- */
@@ -2537,6 +3841,7 @@ function onOpen() {
       .createMenu("Календарь")
       .addItem("1. Первичная настройка", "setup")
       .addItem("2. Показать мою ссылку", "showOwnerLink")
+      .addItem("3. Включить проверку замеров", "enableMeasureCheck")
       .addItem("Указать токен бота", "setBotToken")
       .addToUi();
   } catch (e) {}
@@ -2576,6 +3881,8 @@ function setup() {
   ensureSheet_(ss, SH_ENTRIES, H_ENTRIES);
   ensureSheet_(ss, SH_ENTRIES_R, H_ENTRIES);
   ensureSheet_(ss, SH_LOG, H_LOG);
+  ensureMeetSheets_();
+  seedStatuses_();
 
   var people = loadPeople_();
   var hasOwner = false;
