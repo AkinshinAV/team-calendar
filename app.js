@@ -67,7 +67,12 @@
     bad_mop: "Такого МОП нет в списке таблицы",
     ambiguous: "В таблице две одинаковые строки, МОП не записан",
     mop_col: "Колонка МОП в этом листе не AK, запись остановлена",
-    no_sheet: "Листа на этот месяц ещё нет"
+    no_sheet: "Листа на этот месяц ещё нет",
+    bad_project: "Ссылка на проект: начните с https://, без пробелов",
+    bad_status: "Такого статуса нет",
+    bad_key: "Встреча не найдена",
+    bad_text: "Текст похож на формулу и не сохранён",
+    read: "Таблица КЦ сейчас не открылась"
   };
   const errText = (code) => ERR[code] || "Ошибка: " + code;
 
@@ -254,7 +259,7 @@
     adoptHidden(res, true);
     try { localStorage.setItem(LS_CACHE, JSON.stringify(res)); } catch (e) {}
     if (first) initView();
-    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden, res.slots, res.visits, res.dayOff]);
+    const sig = JSON.stringify([res.entries, res.people, res.me, res.today, res.manage, res.settings, res.sec, res.secs, res.viewHidden, viewHidden, res.slots, res.visits, res.dayOff, res.meetings, res.meetStatuses]);
     if (sig === lastSig) return;
     lastSig = sig;
     renderAll();
@@ -293,7 +298,7 @@
   function renderAll() {
     if (!data) return;
     $("#top").hidden = false; $("#boardWrap").hidden = false; $("#connect").hidden = true;
-    renderTop(); renderSections(); renderViewFilter(); renderSlots(); renderBoard(); renderHints(); renderFab();
+    renderTop(); renderSections(); renderViewFilter(); renderMeetings(); renderSlots(); renderBoard(); renderHints(); renderFab();
   }
 
   /* ---------- секции: Кухни / Ремонт ---------- */
@@ -610,6 +615,79 @@
         sub ? el("span", { class: "sub", text: sub }) : null));
     });
     return box;
+  }
+  function ruDot(ds) {
+    if (!ds || ds.length < 10) return ds || "—";
+    return ds.slice(8, 10) + "." + ds.slice(5, 7) + "." + ds.slice(0, 4);
+  }
+  function renderMeetings() {
+    const host = $("#meetHost");
+    if (!host) return;
+    const pack = data && data.meetings;
+    if (!pack || data.sec === "r") { host.hidden = true; host.replaceChildren(); return; }
+    host.hidden = false;
+    const title = pack.bound ? "Мои встречи · " + pack.mop + (pack.mopName ? " " + pack.mopName : "") : "Мои встречи";
+    const box = el("section", { class: "meet", id: "meetings", "aria-label": "Встречи менеджера" }, el("h2", { text: title }));
+    if (pack.note) box.append(el("p", { class: "meet-note", text: pack.note }));
+    if (!pack.ok) {
+      box.append(el("p", { class: "meet-note", text: pack.note || "Список встреч сейчас не открылся." }));
+      host.replaceChildren(box);
+      return;
+    }
+    if (!pack.bound) { host.replaceChildren(box); return; }
+    const rows = pack.rows || [];
+    if (!rows.length) {
+      box.append(el("p", { class: "meet-note", text: "Замеров с вашим кодом пока нет." }));
+      host.replaceChildren(box);
+      return;
+    }
+    const head = el("tr");
+    ["amo", "Дата", "Заказчик", "Контакт", "Сумма", "Проект", "Комментарий", "Статус", ""].forEach((t) => head.append(el("th", { text: t })));
+    const body = el("tbody");
+    rows.forEach((row) => {
+      const sum = el("input", { type: "text", maxlength: "40", "aria-label": "Сумма, " + (row.name || ""), value: row.sum || "" });
+      const projectProps = { type: "url", maxlength: "300", placeholder: "https://", "aria-label": "Проект, " + (row.name || ""), value: row.project || "" };
+      if (!row.project) projectProps.class = "need-project";
+      const project = el("input", projectProps);
+      const comment = el("input", { type: "text", maxlength: "500", "aria-label": "Комментарий, " + (row.name || ""), value: row.comment || "" });
+      const status = el("select", { "aria-label": "Статус, " + (row.name || "") });
+      status.append(el("option", { value: "", text: "—" }));
+      (pack.statuses || []).forEach((s) => status.append(el("option", { value: s.id, text: s.name })));
+      if (row.status && !(pack.statuses || []).some((s) => s.id === row.status)) {
+        status.append(el("option", { value: row.status, text: row.statusName || row.status }));
+      }
+      status.value = row.status || "";
+      const err = el("div", { class: "meet-err" });
+      const btn = el("button", { class: "btn small", type: "button" }, "Сохранить");
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        err.textContent = "";
+        const res = await post({
+          action: "saveMeeting", withSync: true,
+          from: view.start, to: addDays(view.start, 6),
+          meet: row.key, sum: sum.value, project: project.value, comment: comment.value, status: status.value
+        });
+        btn.disabled = false;
+        if (!res.ok) { err.textContent = errText(res.error); return; }
+        if (hasSyncPayload(res)) applyData(res);
+        else syncNow();
+        toast("Встреча сохранена");
+      });
+      const when = ruDot(row.date) + (row.time ? " " + row.time : "");
+      const amo = row.amo ? el("a", { href: row.amo, target: "_blank", rel: "noopener", text: "amo" }) : el("span", { class: "meet-ke", text: "—" });
+      body.append(el("tr", {},
+        el("td", {}, amo),
+        el("td", { text: when }),
+        el("td", { text: row.name || "" }),
+        el("td", { text: row.phone || "—" }),
+        el("td", {}, sum),
+        el("td", {}, project),
+        el("td", {}, comment),
+        el("td", {}, status),
+        el("td", {}, btn, err)));
+    });
+    box.append(el("div", { class: "meet-scroll" }, el("table", { class: "meet-table" }, el("thead", {}, head), body)));
+    host.replaceChildren(box);
   }
   function renderSlots() {
     const host = $("#slotsHost");
@@ -998,6 +1076,12 @@
       if (m.perms.owner || m.perms.addMgr) menuItem(list, "Люди", m.perms.owner ? "Добавить, права, ссылки, удаление" : "Добавить менеджера", openPeople);
       if (m.perms.archive) menuItem(list, "Журнал изменений", "Кто, что и когда менял", openJournal);
       if (m.perms.owner) menuItem(list, "Сводка в Telegram", "Время и получатели", openTelegram);
+      if (data.meetings) menuItem(list, "Мои встречи", data.meetings.bound ? "Код " + data.meetings.mop : "Нужен код МОП", () => {
+        ctl.closeAll();
+        const n = document.getElementById("meetings");
+        if (n) n.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      if (data.meetStatuses) menuItem(list, "Статусы встреч", "Названия, новые и скрытые", () => { ctl.close(); openStatuses(); });
       menuItem(list, "Обновить", null, () => { ctl.closeAll(); syncNow(); });
       menuItem(list, "Выйти на этом устройстве", "Ссылку придётся вставить заново", () => {
         if (!confirm("Выйти на этом устройстве? Данные в таблице останутся.")) return;
@@ -1098,19 +1182,34 @@
       const secSel = secField(p0.sec);
       const tg = el("input", { type: "text", placeholder: "@username", value: p0.tg ? "@" + p0.tg : "", autocomplete: "off", autocapitalize: "off" });
       const summary = el("input", { type: "checkbox" }); summary.checked = !!p0.summary;
-      const tgBox = el("div", { class: "field" }, el("label", { text: "Telegram для сводки" }), tg,
-        el("div", { class: "note", style: "margin:2px 0 0" }, tgText(p0)), chk(summary, "Присылать ежедневную сводку"));
+      const summaryRow = chk(summary, "Присылать ежедневную сводку");
+      const tgBox = el("div", { class: "field" }, el("label", { text: "Telegram" }), tg,
+        el("div", { class: "note", style: "margin:2px 0 0" }, "Ник без @. После «Старт» у бота по нему приходят замеры. " + tgText(p0)),
+        summaryRow);
       const syncVis = () => {
         const isOwner = p0.role === "owner";
         permBox.hidden = isOwner || role.value !== "admin";
-        tgBox.hidden = !(isOwner || role.value === "admin");
+        tgBox.hidden = false;
+        summaryRow.hidden = !isOwner && role.value !== "admin";
       };
       role.addEventListener("change", syncVis);
       body.append(el("div", { class: "field" }, el("label", { text: "Имя" }), name));
       if (p0.role !== "owner") body.append(el("div", { class: "field" }, el("label", { text: "Роль" }), role));
       if (p0.role !== "owner" && multiSec()) body.append(el("div", { class: "field" }, el("label", { text: "Секция" }), secSel));
       const err = el("div", { class: "err" });
-      body.append(permBox, tgBox, err);
+      let mopSel = null;
+      if (m.perms.owner && Array.isArray(data.mops)) {
+        mopSel = el("select", { "aria-label": "Код МОП" });
+        mopSel.append(el("option", { value: "", text: "не указан" }));
+        data.mops.forEach((x) => mopSel.append(el("option", { value: x.code, text: x.name ? x.code + " — " + x.name : x.code })));
+        let known = !p0.mop;
+        data.mops.forEach((x) => { if (x.code === p0.mop) known = true; });
+        if (p0.mop && !known) mopSel.append(el("option", { value: p0.mop, text: p0.mop }));
+        mopSel.value = p0.mop || "";
+      }
+      body.append(permBox, tgBox);
+      if (mopSel) body.append(el("div", { class: "field" }, el("label", { text: "Код МОП в таблице КЦ" }), mopSel, el("div", { class: "note", text: "По этому коду человек видит свои замеры. Бот узнает его по нику Telegram выше, когда он нажмёт «Старт»." })));
+      body.append(err);
       syncVis();
       const save = el("button", { class: "btn primary", style: "width:100%;margin-bottom:10px", type: "button" }, "Сохранить");
       save.addEventListener("click", async () => {
@@ -1122,6 +1221,7 @@
           payload.perms = { seeAll: perms.seeAll.checked, editAll: perms.editAll.checked, archive: perms.archive.checked, addMgr: perms.addMgr.checked };
         }
         if (!tgBox.hidden) { payload.telegram = tg.value; payload.summary = summary.checked; }
+        if (mopSel) payload.mop = mopSel.value;
         const res = await post(payload);
         save.disabled = false;
         if (!res.ok) { err.textContent = errText(res.error); return; }
@@ -1149,6 +1249,41 @@
           await syncNow(); toast("Удалён"); ctl.close();
         } }, "Удалить человека"));
       }
+    });
+  }
+
+  function openStatuses() {
+    modalOpen("Статусы встреч", (body, ctl) => {
+      const list = data.meetStatuses || [];
+      const inputs = [];
+      list.forEach((s) => {
+        const name = el("input", { type: "text", maxlength: "40", value: s.name, "aria-label": "Название статуса" });
+        const on = el("input", { type: "checkbox" });
+        on.checked = !!s.active;
+        inputs.push({ id: s.id, name: name, on: on });
+        body.append(el("div", { class: "field" }, name, el("label", { class: "check" }, on, "показывать в списке")));
+      });
+      const add = el("input", { type: "text", maxlength: "40", placeholder: "Новый статус", "aria-label": "Новый статус" });
+      const err = el("div", { class: "err" });
+      const btn = el("button", { class: "btn primary", type: "button", style: "width:100%" }, "Сохранить");
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        err.textContent = "";
+        const res = await post({
+          action: "saveStatuses", withSync: true,
+          from: view.start, to: addDays(view.start, 6),
+          items: inputs.map((x) => ({ id: x.id, name: x.name.value, active: x.on.checked })),
+          add: add.value
+        });
+        btn.disabled = false;
+        if (!res.ok) { err.textContent = errText(res.error); return; }
+        if (hasSyncPayload(res)) applyData(res);
+        else await syncNow();
+        toast("Статусы сохранены");
+        ctl.close();
+      });
+      body.append(el("div", { class: "field" }, el("label", { text: "Добавить" }), add), err, btn);
+      body.append(el("p", { class: "note", text: "Снятая галочка прячет статус из выбора. Уже проставленные встречи его сохраняют. Строки из таблицы не удаляются." }));
     });
   }
 
