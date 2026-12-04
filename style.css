@@ -398,6 +398,10 @@ button.li:active { background: var(--plaster); }
   width: 100%; min-height: 32px; border: 1px solid var(--line); border-radius: 8px;
   padding: 0 6px; background: #fff;
 }
+.meet-table input.need-project {
+  border-color: var(--danger);
+  background: #F8E6E6;
+}
 .meet-table a { color: var(--ok); font-weight: 700; }
 .meet-ke { color: var(--muted); }
 .meet-err { color: var(--danger); font-size: .72rem; margin-top: 2px; }

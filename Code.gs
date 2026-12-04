@@ -2412,6 +2412,17 @@ function pollTelegram_() {
         tgCall_("sendMessage", { chat_id: map[p.tg], text: "Готово, вы подключены к календарю занятости. Сводка будет приходить сюда, когда владелец включит её для вас." });
       }
     }
+    var seenCode = {};
+    for (var d = 0; d < people.length; d++) {
+      if (!people[d].active) continue;
+      if (people[d].tg === "") continue;
+      if (found.indexOf(people[d].tg) === -1) continue;
+      var mb = bindByPerson_(people[d].id);
+      if (!mb) continue;
+      if (seenCode[normName_(mb.code)]) continue;
+      seenCode[normName_(mb.code)] = true;
+      try { deliverPending_(mb.code); } catch (eDel) { Logger.log("deliver " + errorText_(eDel)); }
+    }
   }
   return { ok: okAll };
 }
@@ -2723,9 +2734,21 @@ function bindByChat_(chat) {
 
 function chatOf_(binds, code) {
   var want = normName_(code);
+  var people = loadPeople_();
+  var chats = chatMap_(PropertiesService.getScriptProperties());
   var i;
   for (i = 0; i < binds.length; i++) {
-    if (normName_(binds[i].code) === want) return str_(binds[i].chat);
+    if (normName_(binds[i].code) !== want) continue;
+    if (binds[i].person === "") continue;
+    var p;
+    for (p = 0; p < people.length; p++) {
+      if (people[p].id !== binds[i].person) continue;
+      if (!people[p].active) return "";
+      if (people[p].tg === "") return "";
+      var chat = chats[people[p].tg];
+      if (!chat) return "";
+      return String(chat);
+    }
   }
   return "";
 }
@@ -3155,7 +3178,7 @@ function cleanUser_(v, max) {
 
 function cleanProject_(v) {
   var t = cleanText_(v, 300);
-  if (t === "") return { error: "need_project" };
+  if (t === "") return { value: "" };
   if (t.charAt(0) === "=") return { error: "bad_project" };
   if (t.indexOf("https://") !== 0) {
     if (t.indexOf("http://") !== 0) return { error: "bad_project" };
@@ -3195,7 +3218,7 @@ function meetingsFor_(c) {
   if (!bind) {
     return {
       ok: true, bound: false, mop: "", mopName: "",
-      note: "Код МОП не указан. Его выбирает владелец в карточке человека. В боте напишите свой код, например ПАА.",
+      note: "Код МОП не указан. Его выбирает владелец в карточке человека, там же ник Telegram.",
       keNote: "", statuses: active, rows: []
     };
   }
@@ -3206,15 +3229,11 @@ function meetingsFor_(c) {
     if (normName_(cat.rows[i].mop) !== normName_(bind.code)) continue;
     mine.push(publicMeeting_(cat.rows[i], fields, statuses));
   }
-  var keNote = "";
-  if (!cat.keColumn) {
-    if (!cat.keAny) keNote = "В таблице КЦ нет колонки с номером КЭ и в строках замеров такого номера нет.";
-  }
   var note = "";
   if (cat.notes.length) note = cat.notes[0];
   return {
     ok: true, bound: true, mop: bind.code, mopName: bind.name,
-    note: note, keNote: keNote, statuses: active, rows: mine
+    note: note, keNote: "", statuses: active, rows: mine
   };
 }
 
@@ -3525,23 +3544,6 @@ function isListText_(text) {
   return false;
 }
 
-function pickerText_(pairs) {
-  var lines = [];
-  lines.push("Если вы менеджер замеров, ответьте своим кодом из таблицы КЦ.");
-  if (!pairs.length) {
-    lines.push("Список кодов сейчас не прочитался. Напишите код ещё раз чуть позже.");
-    return lines.join("\n");
-  }
-  var i;
-  for (i = 0; i < pairs.length; i++) {
-    var line = pairs[i].code;
-    if (pairs[i].name !== "") line = line + " — " + pairs[i].name;
-    lines.push(line);
-  }
-  lines.push("После этого напишите «встречи».");
-  return lines.join("\n");
-}
-
 function statusLine_() {
   var all = loadStatuses_();
   var names = [];
@@ -3567,7 +3569,7 @@ function helpText_(bind) {
   lines.push("комментарий: текст");
   lines.push("статус: дожимаем");
   lines.push("Первая строка — номер из списка или номер сделки amo.");
-  lines.push("Ссылка на проект обязательна.");
+  lines.push("Проект можно не указывать. Если указываете, ссылка начинается с https://.");
   var st = statusLine_();
   if (st !== "") lines.push(st);
   return lines.join("\n");
@@ -3577,6 +3579,7 @@ function meetingBits_(n, m, f, stName) {
   var head = String(n) + ". " + ruDate_(m.when);
   if (m.time !== "") head = head + " " + m.time;
   head = head + " " + m.name;
+  if (/^a\d+$/.test(m.key)) head = head + ", сделка " + m.key.slice(1);
   var lines = [head];
   if (m.amo !== "") lines.push("amo: " + m.amo);
   else lines.push("amo: ссылка не заполнена");
@@ -3586,8 +3589,9 @@ function meetingBits_(n, m, f, stName) {
   if (stName === "") tail = tail + "не выбран";
   else tail = tail + stName;
   if (f.sum !== "") tail = tail + ", сумма " + f.sum;
-  if (f.project === "") tail = tail + ", проект не указан";
   lines.push(tail);
+  if (f.project === "") lines.push("проект: не заполнен");
+  else lines.push("проект: " + f.project);
   return lines.join("\n");
 }
 
@@ -3733,17 +3737,12 @@ function savePatch_(meeting, patch, who) {
       status = id;
     }
   }
-  if (project === "") return "need_project";
   writeFields_(meeting.key, sum, project, comment, status, who);
   log_(who, "заполнил встречу", meeting.name, meeting.when, cur.project, project, "k");
   return "";
 }
 
 function replyErr_(chat, code) {
-  if (code === "need_project") {
-    tgSend_(chat, "Нужна ссылка на проект. Она обязательна. Начните строкой «проект: https://...».");
-    return;
-  }
   if (code === "bad_project") {
     tgSend_(chat, "Ссылка на проект должна начинаться с https:// и быть без пробелов.");
     return;
@@ -3760,33 +3759,52 @@ function replyErr_(chat, code) {
   tgSend_(chat, "Не удалось сохранить. Проверьте номер встречи и поля.");
 }
 
+function personByUsername_(username) {
+  if (username === "") return null;
+  var people = loadPeople_();
+  var i;
+  for (i = 0; i < people.length; i++) {
+    if (!people[i].active) continue;
+    if (people[i].tg === username) return people[i];
+  }
+  return null;
+}
+
+function meetUser_(username) {
+  var person = personByUsername_(username);
+  if (!person) return null;
+  var bind = bindByPerson_(person.id);
+  if (!bind) return { code: "", name: person.name };
+  return { code: bind.code, name: bind.name };
+}
+
 function routeTg_(props, msg, text) {
   if (text === "") return;
   var chat = String(msg.chat.id);
-  var pairs = designerPairs_(props);
   var username = "";
   if (msg.from) {
     if (msg.from.username) username = String(msg.from.username).toLowerCase();
   }
-  var pair = canonPair_(pairs, text.trim());
-  if (pair) {
-    if (text.trim().indexOf("\n") < 0) {
-      bindChat_(pair, chat, username);
-      var boundNow = bindByChat_(chat);
-      if (boundNow) {
-        tgSend_(chat, helpText_(boundNow));
-        deliverPending_(boundNow.code);
-      }
-      return;
+  if (username === "") {
+    if (isStartText_(text)) {
+      tgSend_(chat, "В Telegram не задано имя пользователя. Без него бот не узнает, кто вы. Задайте username в настройках Telegram и попросите владельца вписать этот ник в разделе «Люди».");
     }
-  }
-  var bind = bindByChat_(chat);
-  if (isStartText_(text)) {
-    if (bind) tgSend_(chat, helpText_(bind));
-    else tgSend_(chat, pickerText_(pairs));
     return;
   }
-  if (!bind) return;
+  var who = meetUser_(username);
+  if (isStartText_(text)) {
+    if (!who) return;
+    if (who.code === "") return;
+    tgSend_(chat, helpText_(who));
+    try { deliverPending_(who.code); } catch (eStart) { Logger.log("deliver " + errorText_(eStart)); }
+    return;
+  }
+  if (!who) return;
+  if (who.code === "") {
+    if (isListText_(text)) tgSend_(chat, "Владелец ещё не указал ваш код МОП в разделе «Люди».");
+    return;
+  }
+  var bind = { code: who.code, name: who.name };
   if (isListText_(text)) {
     sendMeetingList_(chat, bind);
     return;

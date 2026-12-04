@@ -236,8 +236,7 @@ t("до нажатия «Старт» сводка не уходит; после
   assert.equal(st.find((p) => p.id === a1.id).tgStatus, "ok");
   assert.equal(st.find((p) => p.id === a2.id).tgStatus, "wait", "в группе не считается");
   assert.ok(env.tg.sent.some((m) => m.chat_id === "111" && /подключены/.test(m.text)), "подтверждение подключения");
-  assert.ok(env.tg.sent.some((m) => m.chat_id === "333" && /кодом/.test(m.text)), "менеджеру без username предлагаем выбрать код");
-  assert.ok(!env.tg.sent.some((m) => m.chat_id === "333" && /подключены/.test(m.text)), "чужим не пишем, что сводка подключена");
+  assert.ok(!env.tg.sent.some((m) => m.chat_id === "333"), "чужим код МОП не предлагаем и сводку не подтверждаем");
   assert.equal(JSON.stringify(sync(ownerKey)).includes("111"), false, "chat_id не отдаётся сайту");
 });
 t("сводка: только отмеченным админам с chat_id; по каждому менеджеру", () => {
@@ -1074,8 +1073,7 @@ console.log("Встречи менеджера");
     assert.equal(olga.date, "2026-11-15");
     assert.equal(victor.date, "2026-12-08");
     assert.equal(victor.time, "16:00");
-    assert.equal(olga.ke, "");
-    assert.match(g.meetings.keNote, /КЭ/);
+    assert.equal(g.meetings.keNote, "");
     assert.equal(g.meetings.rows.some((x) => x.name === "ХАКИМОВ"), false);
     const owner = e.call({ action: "sync", key: ownerKey, from: "2026-12-04", to: "2026-12-04" });
     assert.equal(owner.meetings, undefined);
@@ -1096,10 +1094,12 @@ console.log("Встречи менеджера");
     assert.equal(r2.sent, 0);
     assert.equal(e.tg.sent.length, 0);
   });
-  t("пустое поле МОП, затем имя: одно уведомление, без телефона, со ссылкой и комментариями", () => {
-    e.tg.updates.push({ update_id: 800, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "паа" } });
+  t("пустое поле МОП, затем имя: одно уведомление по нику из «Люди», без телефона", () => {
+    assert.equal(e.call({ action: "updatePerson", key: ownerKey, id: ivan.id, telegram: "@Ivan_M" }).ok, true);
+    e.tg.updates.push({ update_id: 800, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "/start" } });
     assert.equal(e.call({ action: "tgRefresh", key: ownerKey }).ok, true);
-    assert.ok(e.tg.sent.some((m) => m.chat_id === "555" && /ПАА/.test(m.text)));
+    assert.ok(e.tg.sent.some((m) => m.chat_id === "555" && /встречи/.test(m.text)));
+    assert.ok(!e.tg.sent.some((m) => /ответьте своим кодом/.test(m.text)));
     e.tg.sent.length = 0;
     e.putExt(SLOTS, sheet, 13, 8, "ПАА");
     e.cache = {};
@@ -1141,11 +1141,14 @@ console.log("Встречи менеджера");
     assert.equal(r.sent, 0);
     assert.equal(e.tg.sent.length, 0);
   });
-  t("проект обязателен, поля сохраняет менеджер и владелец, чужой менеджер нет", () => {
+  t("пустой проект сохраняется, кривая ссылка нет, чужой менеджер не пишет", () => {
     const maria = e.call({ action: "sync", key: gKey }).meetings.rows.find((x) => x.name === "МАРИЯ");
     assert.ok(maria);
     assert.equal(e.call({ action: "saveMeeting", key: gKey, meet: "nope", sum: "150000", project: "", comment: "", status: "" }).error, "bad_key");
-    assert.equal(e.call({ action: "saveMeeting", key: gKey, meet: maria.key, sum: "150000", project: "", comment: "ждём", status: "" }).error, "need_project");
+    const empty = e.call({ action: "saveMeeting", key: gKey, meet: maria.key, sum: "150000", project: "", comment: "ждём", status: "", withSync: true });
+    assert.equal(empty.ok, true);
+    assert.equal(empty.meetings.rows.find((x) => x.key === maria.key).project, "");
+    assert.equal(empty.meetings.rows.find((x) => x.key === maria.key).comment, "ждём");
     assert.equal(e.call({ action: "saveMeeting", key: gKey, meet: maria.key, sum: "150000", project: "=HYPERLINK(1)", comment: "", status: "" }).error, "bad_project");
     assert.equal(e.call({ action: "saveMeeting", key: gKey, meet: maria.key, sum: "150000", project: "сайт.ру", comment: "", status: "" }).error, "bad_project");
     const st = e.call({ action: "sync", key: gKey }).meetings.statuses;
@@ -1200,14 +1203,15 @@ console.log("Встречи менеджера");
     assert.equal(wait.noChat, 1);
     assert.equal(e.tg.sent.length, 0);
     assert.equal(e.ctx.checkMeasureAssign().sent, 0);
-    e.tg.updates.push({ update_id: 801, message: { chat: { id: 777, type: "private" }, from: {}, text: "Бельков Герман" } });
+    assert.equal(e.call({ action: "updatePerson", key: ownerKey, id: german.id, telegram: "german_m" }).ok, true);
+    e.tg.updates.push({ update_id: 801, message: { chat: { id: 777, type: "private" }, from: { username: "german_m" }, text: "/start" } });
     e.tg.sent.length = 0;
     assert.equal(e.call({ action: "tgRefresh", key: ownerKey }).ok, true);
     assert.ok(e.tg.sent.some((m) => m.chat_id === "777" && /Светы/.test(m.text)));
     const n = e.tg.sent.filter((m) => /Светы/.test(m.text)).length;
     assert.equal(n, 1);
   });
-  t("бот отдаёт встречи и принимает поля, проект обязателен", () => {
+  t("бот отдаёт встречи по нику и сохраняет без проекта", () => {
     e.tg.updates.push({ update_id: 802, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "встречи" } });
     e.tg.sent.length = 0;
     assert.equal(e.call({ action: "tgRefresh", key: ownerKey }).ok, true);
@@ -1220,8 +1224,15 @@ console.log("Встречи менеджера");
     e.tg.updates.push({ update_id: 803, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "37000009\nстатус: дожимаем" } });
     e.tg.sent.length = 0;
     e.call({ action: "tgRefresh", key: ownerKey });
-    assert.match(e.tg.sent.map((m) => m.text).join("\n"), /проект/i);
-    e.tg.updates.push({ update_id: 804, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "34402595\nсумма: 90000\nпроект: https://project.example/elena\nкомментарий: созвон\nстатус: дожимаем" } });
+    assert.match(e.tg.sent.map((m) => m.text).join("\n"), /Сохранено/);
+    const nina = e.call({ action: "sync", key: iKey }).meetings.rows.find((x) => x.name === "НИНА");
+    assert.equal(nina.project, "");
+    assert.equal(nina.statusName, "дожимаем");
+    e.tg.updates.push({ update_id: 805, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "встречи" } });
+    e.tg.sent.length = 0;
+    e.call({ action: "tgRefresh", key: ownerKey });
+    assert.match(e.tg.sent.map((m) => m.text).join("\n"), /проект: не заполнен/);
+    e.tg.updates.push({ update_id: 806, message: { chat: { id: 555, type: "private" }, from: { username: "ivan_m" }, text: "34402595\nсумма: 90000\nпроект: https://project.example/elena\nкомментарий: созвон\nстатус: дожимаем" } });
     e.tg.sent.length = 0;
     e.call({ action: "tgRefresh", key: ownerKey });
     assert.match(e.tg.sent.map((m) => m.text).join("\n"), /Сохранено/);

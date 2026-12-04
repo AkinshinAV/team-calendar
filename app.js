@@ -68,7 +68,6 @@
     ambiguous: "В таблице две одинаковые строки, МОП не записан",
     mop_col: "Колонка МОП в этом листе не AK, запись остановлена",
     no_sheet: "Листа на этот месяц ещё нет",
-    need_project: "Ссылка на проект обязательна",
     bad_project: "Ссылка на проект: начните с https://, без пробелов",
     bad_status: "Такого статуса нет",
     bad_key: "Встреча не найдена",
@@ -630,7 +629,6 @@
     const title = pack.bound ? "Мои встречи · " + pack.mop + (pack.mopName ? " " + pack.mopName : "") : "Мои встречи";
     const box = el("section", { class: "meet", id: "meetings", "aria-label": "Встречи менеджера" }, el("h2", { text: title }));
     if (pack.note) box.append(el("p", { class: "meet-note", text: pack.note }));
-    if (pack.keNote) box.append(el("p", { class: "meet-note", text: pack.keNote }));
     if (!pack.ok) {
       box.append(el("p", { class: "meet-note", text: pack.note || "Список встреч сейчас не открылся." }));
       host.replaceChildren(box);
@@ -644,11 +642,13 @@
       return;
     }
     const head = el("tr");
-    ["ID", "amo", "Дата", "Заказчик", "Контакт", "Сумма", "Проект", "Комментарий", "Статус", ""].forEach((t) => head.append(el("th", { text: t })));
+    ["amo", "Дата", "Заказчик", "Контакт", "Сумма", "Проект", "Комментарий", "Статус", ""].forEach((t) => head.append(el("th", { text: t })));
     const body = el("tbody");
     rows.forEach((row) => {
       const sum = el("input", { type: "text", maxlength: "40", "aria-label": "Сумма, " + (row.name || ""), value: row.sum || "" });
-      const project = el("input", { type: "url", maxlength: "300", placeholder: "https://", "aria-label": "Проект, " + (row.name || ""), value: row.project || "" });
+      const projectProps = { type: "url", maxlength: "300", placeholder: "https://", "aria-label": "Проект, " + (row.name || ""), value: row.project || "" };
+      if (!row.project) projectProps.class = "need-project";
+      const project = el("input", projectProps);
       const comment = el("input", { type: "text", maxlength: "500", "aria-label": "Комментарий, " + (row.name || ""), value: row.comment || "" });
       const status = el("select", { "aria-label": "Статус, " + (row.name || "") });
       status.append(el("option", { value: "", text: "—" }));
@@ -676,7 +676,6 @@
       const when = ruDot(row.date) + (row.time ? " " + row.time : "");
       const amo = row.amo ? el("a", { href: row.amo, target: "_blank", rel: "noopener", text: "amo" }) : el("span", { class: "meet-ke", text: "—" });
       body.append(el("tr", {},
-        el("td", { class: row.ke ? "" : "meet-ke", text: row.ke || "—" }),
         el("td", {}, amo),
         el("td", { text: when }),
         el("td", { text: row.name || "" }),
@@ -1183,12 +1182,15 @@
       const secSel = secField(p0.sec);
       const tg = el("input", { type: "text", placeholder: "@username", value: p0.tg ? "@" + p0.tg : "", autocomplete: "off", autocapitalize: "off" });
       const summary = el("input", { type: "checkbox" }); summary.checked = !!p0.summary;
-      const tgBox = el("div", { class: "field" }, el("label", { text: "Telegram для сводки" }), tg,
-        el("div", { class: "note", style: "margin:2px 0 0" }, tgText(p0)), chk(summary, "Присылать ежедневную сводку"));
+      const summaryRow = chk(summary, "Присылать ежедневную сводку");
+      const tgBox = el("div", { class: "field" }, el("label", { text: "Telegram" }), tg,
+        el("div", { class: "note", style: "margin:2px 0 0" }, "Ник без @. После «Старт» у бота по нему приходят замеры. " + tgText(p0)),
+        summaryRow);
       const syncVis = () => {
         const isOwner = p0.role === "owner";
         permBox.hidden = isOwner || role.value !== "admin";
-        tgBox.hidden = !(isOwner || role.value === "admin");
+        tgBox.hidden = false;
+        summaryRow.hidden = !isOwner && role.value !== "admin";
       };
       role.addEventListener("change", syncVis);
       body.append(el("div", { class: "field" }, el("label", { text: "Имя" }), name));
@@ -1206,7 +1208,7 @@
         mopSel.value = p0.mop || "";
       }
       body.append(permBox, tgBox);
-      if (mopSel) body.append(el("div", { class: "field" }, el("label", { text: "Код МОП в таблице КЦ" }), mopSel, el("div", { class: "note", text: "По этому коду человек видит свои замеры на сайте. В боте он сам выбирает тот же код." })));
+      if (mopSel) body.append(el("div", { class: "field" }, el("label", { text: "Код МОП в таблице КЦ" }), mopSel, el("div", { class: "note", text: "По этому коду человек видит свои замеры. Бот узнает его по нику Telegram выше, когда он нажмёт «Старт»." })));
       body.append(err);
       syncVis();
       const save = el("button", { class: "btn primary", style: "width:100%;margin-bottom:10px", type: "button" }, "Сохранить");
